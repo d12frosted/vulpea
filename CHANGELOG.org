@@ -237,6 +237,8 @@
 
 *Documentation*
 
+- [[https://github.com/d12frosted/vulpea/discussions/599][vulpea#599]] The user guide shows how to pick a note type when =vulpea-find= or =vulpea-insert= creates a note, which is what =org-roam-capture-templates= users look for: one function for both commands, with the =org-capture= menu, template files and a title format per type. It replaces the "Quick Capture Integration" example, which created every note with the same fixed title and left the file behind when the capture was aborted. The recipe is run by the tests straight from the guide. Thanks to @mrsmond for asking and to @Mefamex for pointing at the right hook.
+
 - The comparison guide's performance section now quotes [[https://github.com/d12frosted/org-notes-bench][org-notes-bench]], a shared benchmark that runs org-roam, org-node, Supertag and vulpea on the same generated notes, instead of vulpea's own numbers only.
 
 - The configuration guide opens its sync part with the five settings that actually decide how the database follows your files: autosync, the startup scan, external change detection, which process parses, and the parse method, with their defaults in one table. Options that only tune those (batching, polling interval, worker flow control and watchdog, parse granularity, the dir-locals reaction, progress and status messages) moved to an Advanced Sync Tuning chapter, and indexing scope (heading-level notes, archives, index filters, plain links) has a chapter of its own. Nothing was removed.
