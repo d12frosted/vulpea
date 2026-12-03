@@ -666,7 +666,7 @@ sample), `checked' (with :sampled and :diffs, see
         (hook-changes nil)
         (issues nil)
         (fswatch (executable-find "fswatch"))
-        (fd (executable-find "fd"))
+        (fd (vulpea-db-sync--fd-executable))
         (notes (vulpea-doctor--note-count)))
     ;; Sync directories
     (if (null vulpea-db-sync-directories)
@@ -692,8 +692,8 @@ sample), `checked' (with :sampled and :diffs, see
                     " installed (Doom users: re-run 'doom env').")
             issues))
     (unless fd
-      (push (concat "fd not found on `exec-path' - directory scans fall"
-                    " back to find, which is much slower on large"
+      (push (concat "fd (or fdfind) not found on `exec-path' - directory"
+                    " scans fall back to find, which is much slower on large"
                     " collections. Install fd, or fix Emacs's PATH if it"
                     " is already installed (Doom users: re-run 'doom env').")
             issues))
@@ -1065,7 +1065,7 @@ Keys are reasons from `vulpea-db-worker-rejection-reasons'.")
                 (vulpea-doctor--consistency-summary))
        ""
        "External Tools"
-       (funcall line "fd" (or (executable-find "fd") "not found"))
+       (funcall line "fd" (or (vulpea-db-sync--fd-executable) "not found"))
        (funcall line "fswatch" (or (executable-find "fswatch") "not found"))
        (funcall line "rg" (or (executable-find "rg") "not found"))
        (funcall line "git" (or (executable-find "git") "not found"))

@@ -164,6 +164,17 @@ active\" issue would only repeat it without the reason."
     (let ((issues (vulpea-doctor--issues)))
       (should (seq-some (lambda (i) (string-match-p "\\bfd\\b" i)) issues)))))
 
+(ert-deftest vulpea-doctor-fdfind-counts-as-fd ()
+  "fd installed as fdfind (Debian, Ubuntu) is found, not reported missing."
+  (vulpea-doctor-test--with-tools '(("fdfind" . "/usr/bin/fdfind")
+                                    ("fswatch" . "/usr/bin/fswatch"))
+    (let ((issues (vulpea-doctor--issues)))
+      (should-not (seq-some (lambda (i) (string-match-p "\\bfd\\b" i))
+                            issues)))
+    (vulpea-test--with-temp-db
+      (vulpea-db)
+      (should (string-match-p "fd +/usr/bin/fdfind" (vulpea-doctor))))))
+
 (ert-deftest vulpea-doctor-issue-shadowed-org ()
   "An Org copy shadowing the loaded one on `load-path' is reported."
   (let ((stale (make-temp-file "vulpea-doctor-stale-org-" t)))

@@ -54,7 +54,7 @@ Then run =doom sync= and restart Emacs. To update Vulpea later, use =doom sync -
 
 #+begin_src emacs-lisp
 (executable-find "fswatch") ; should return a path, not nil
-(executable-find "fd")
+(executable-find "fd")      ; or "fdfind" on Debian and Ubuntu
 #+end_src
 
 If you use Doom's =:lang org +roam2= module: Vulpea 2.x is fully independent of org-roam - they can run side by side, each with its own database. Vulpea reads aliases from =ALIASES=, not =ROAM_ALIASES=; set =vulpea-buffer-alias-property= to ="ROAM_ALIASES"= to keep the org-roam ones.
@@ -88,7 +88,7 @@ Add to your Emacs configuration:
 | =fswatch= | Detects file changes made outside Emacs (git, sync tools) | =brew install fswatch= / =apt install fswatch= / =pacman -S fswatch= |
 | =fd=      | Faster file listing than =find=                           | =brew install fd= / =apt install fd-find= / =pacman -S fd=           |
 
-=fswatch= reports external changes (git pull, Dropbox sync, etc.) as they happen. Without it, Vulpea falls back to polling: every few seconds it lists your directories and checks what changed. =fd= makes each listing faster than =find= (29ms vs 72ms for 14k notes, see [[file:../bench/README.md][bench/README.md]]).
+=fswatch= reports external changes (git pull, Dropbox sync, etc.) as they happen. Without it, Vulpea falls back to polling: every few seconds it lists your directories and checks what changed. =fd= makes each listing faster than =find= (29ms vs 72ms for 14k notes, see [[file:../bench/README.md][bench/README.md]]). Debian and Ubuntu install it as =fdfind=, and Vulpea finds it under either name.
 
 If you sync notes via git or cloud tools, or have a large collection, install =fswatch=. Linux distributions do not install it by default, and polling checks every file from Emacs, which gets expensive at tens of thousands of notes (see [[file:configuration.org::*Polling Interval][Polling Interval]]). =fd= helps with the startup scan and with polling when =fswatch= is missing.
 

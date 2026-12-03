@@ -2118,6 +2118,38 @@ This is the path taken for directories discovered at runtime (a
     (should done)
     result))
 
+(ert-deftest vulpea-db-sync-fd-executable ()
+  "fd is found under either name, fdfind first.
+
+Debian and Ubuntu install fd as fdfind, because fd there is another
+program (fdclone's file manager), so fdfind is the unambiguous name."
+  (cl-flet ((lookup (tools)
+              (cl-letf (((symbol-function 'executable-find)
+                         (lambda (name &rest _) (cdr (assoc name tools)))))
+                (vulpea-db-sync--fd-executable))))
+    (should (equal (lookup '(("fd" . "/usr/bin/fd"))) "/usr/bin/fd"))
+    (should (equal (lookup '(("fdfind" . "/usr/bin/fdfind")))
+                   "/usr/bin/fdfind"))
+    (should (equal (lookup '(("fd" . "/usr/bin/fd")
+                             ("fdfind" . "/usr/bin/fdfind")))
+                   "/usr/bin/fdfind"))
+    (should-not (lookup nil))))
+
+(ert-deftest vulpea-db-sync-scan-files-async-runs-fdfind ()
+  "The scan runs fd under the name it is installed as."
+  (let (command)
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (name &rest _)
+                 (and (equal name "fdfind") "/usr/bin/fdfind")))
+              ((symbol-function 'make-process)
+               (lambda (&rest args)
+                 (setq command (plist-get args :command))
+                 nil)))
+      (vulpea-db-sync--scan-files-async (list temporary-file-directory)
+                                        #'ignore))
+    (should (equal (car command) "/usr/bin/fdfind"))
+    (should (member "--no-ignore" command))))
+
 (ert-deftest vulpea-db-sync-scan-files-async-symlinked-root-find ()
   "The find fallback lists files under a symlinked root.
 
@@ -2138,7 +2170,7 @@ see an empty directory."
                  (files
                   (cl-letf (((symbol-function 'executable-find)
                              (lambda (name &rest args)
-                               (unless (equal name "fd")
+                               (unless (member name '("fd" "fdfind"))
                                  (apply orig name args)))))
                     (vulpea-db-sync-test--scan-async (list link)))))
             (should (= 2 (length files)))
@@ -2211,7 +2243,8 @@ Checks that every path arrives intact and in NFC."
                  (files
                   (cl-letf (((symbol-function 'executable-find)
                              (lambda (name &rest args)
-                               (unless (and (not use-fd) (equal name "fd"))
+                               (unless (and (not use-fd)
+                                            (member name '("fd" "fdfind")))
                                  (apply orig name args)))))
                     (vulpea-db-sync-test--scan-async (list base)))))
             (should (equal (sort (copy-sequence files) #'string<)

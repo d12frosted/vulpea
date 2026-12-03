@@ -865,6 +865,15 @@ through filename syscalls."
         (setq start (1+ eol))))
     (nreverse files)))
 
+(defun vulpea-db-sync--fd-executable ()
+  "Return the absolute path of fd, or nil when it is not installed.
+
+Debian and Ubuntu install fd as fdfind, since fd there names another
+program (the fdclone file manager).  That name is tried first: it only
+ever means fd, while plain fd may be the file manager."
+  (or (executable-find "fdfind")
+      (executable-find "fd")))
+
 (defun vulpea-db-sync--scan-files-async (dirs callback)
   "List org files in DIRS asynchronously, call CALLBACK with file list.
 
@@ -874,8 +883,9 @@ CALLBACK receives a list of absolute file paths."
          (dir (car dirs))
          (expanded-dir (expand-file-name dir))
          (extensions (vulpea-db--all-extensions))
-         (cmd (if (executable-find "fd")
-                  (append (list "fd" "--type" "f")
+         (fd (vulpea-db-sync--fd-executable))
+         (cmd (if fd
+                  (append (list fd "--type" "f")
                           (mapcan (lambda (ext)
                                     (list "--extension" (substring ext 1)))
                                   extensions)
