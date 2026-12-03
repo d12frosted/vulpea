@@ -258,7 +258,7 @@ Vulpea locates =fswatch= (and =fd=) via =executable-find=, which uses Emacs's ow
 
 #+begin_src emacs-lisp
 (executable-find "fswatch") ; should return a path, not nil
-(executable-find "fd")
+(executable-find "fd")      ; or "fdfind" on Debian and Ubuntu
 #+end_src
 
 If either returns =nil=:
