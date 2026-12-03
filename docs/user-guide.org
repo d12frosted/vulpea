@@ -918,6 +918,49 @@ The title stayed out of the loop the whole way: a tag or the content
 defines the group, an id reaches a member, and a query aggregates it.
 None of it went through a title.
 
+** Hiding Notes from Completion
+
+Some headings get an =ID= only so that something can point at them: a
+link, an =org-transclusion= block, a capture target. Their titles
+("Summary", "Example", "Step 3") mean nothing out of context, so in
+=vulpea-find= and =vulpea-insert= they are just noise.
+
+=VULPEA_IGNORE= is the wrong tool for this (see [[file:getting-started.org::*Excluding Notes][Excluding Notes]]). It
+takes the note out of the database, so the links pointing at it lose
+their target: no backlinks, nothing for queries to find, and the id is
+no longer registered with =org-id= by vulpea. Hiding is a completion
+concern, and the default filters are where it goes. Mark the notes
+with a tag and drop it from both commands:
+
+#+begin_src emacs-lisp
+(defun my-vulpea-note-visible-p (note)
+  "Return non-nil unless NOTE is tagged hidden."
+  (not (member "hidden" (vulpea-note-tags note))))
+
+(setq vulpea-find-default-filter #'my-vulpea-note-visible-p
+      vulpea-insert-default-filter #'my-vulpea-note-visible-p
+      vulpea-select-cache-default-filters t)
+#+end_src
+
+The filter looks at the note and nothing else, which is what
+=vulpea-select-cache-default-filters= asks for, so both commands keep
+using the candidate cache. Doing the same through
+=vulpea-find-default-candidates-source= works too, but any source other
+than =vulpea-db-query= makes the commands skip the cache and read every
+note again on each call.
+
+Tags are inherited, so a =hidden= tag on a heading hides its child
+notes too, and =#+filetags: :hidden:= hides the whole file. If you want
+the tag to stay on the heading that carries it, add it to
+=org-tags-exclude-from-inheritance=. Vulpea notices that setting
+change and re-indexes on the next start.
+
+A hidden note is still a note. Links to it resolve, it shows up in
+backlinks and queries, and its id is matchable in completion (see
+[[*Selecting by Id][Selecting by Id]]), so pasting the id finds it when you need it. Tags
+are only one way to mark notes: the filter can check a property, the
+level, a path, anything stored on the note.
+
 * Next Steps
 
 - [[file:configuration.org][Configuration]] - Indexing, sync and note creation options

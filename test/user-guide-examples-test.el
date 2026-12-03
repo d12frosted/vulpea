@@ -141,5 +141,79 @@
     (should-not visited)
     (should-not (directory-files-recursively notes "\\.org\\'"))))
 
+(declare-function my-vulpea-note-visible-p "user-guide.org")
+
+(ert-deftest vulpea-user-guide-hidden-notes ()
+  "Hidden notes stay in the database but out of the cached candidates."
+  (vulpea-test--with-temp-db-and-files
+      '((:name "visible.org"
+         :content ":PROPERTIES:
+:ID: visible
+:END:
+#+title: Visible
+
+Quoting [[id:fragment][the fragment]].
+")
+        (:name "mixed.org"
+         :content ":PROPERTIES:
+:ID: mixed
+:END:
+#+title: Mixed
+
+* Fragment :hidden:
+:PROPERTIES:
+:ID: fragment
+:END:
+")
+        (:name "hidden.org"
+         :content ":PROPERTIES:
+:ID: hidden-file
+:END:
+#+title: Hidden file
+#+filetags: :hidden:
+
+* Child
+:PROPERTIES:
+:ID: child
+:END:
+"))
+    (let ((vulpea-select-cache t)
+          (vulpea-select-cache-prewarm nil)
+          (vulpea-select-dyncontext-fn nil)
+          (vulpea-select-cache-default-filters nil)
+          (vulpea-find-default-filter nil)
+          (vulpea-insert-default-filter nil)
+          (vulpea-find-default-candidates-source #'vulpea-db-query)
+          (vulpea-insert-default-candidates-source #'vulpea-db-query))
+      (vulpea-select-cache-drop)
+      (unwind-protect
+          (progn
+            (dolist (form (vulpea-user-guide-test--forms
+                           "Hiding Notes from Completion"))
+              (eval form t))
+            ;; served from the cache, not the uncached path
+            (should (vulpea-select-cache-serves-p
+                     nil nil vulpea-find-default-filter
+                     vulpea-find-default-candidates-source t))
+            (should (vulpea-select-cache-serves-p
+                     nil nil vulpea-insert-default-filter
+                     vulpea-insert-default-candidates-source t))
+            ;; the tagged heading and everything under the filetag are out
+            (should (equal
+                     (sort (mapcar
+                            (lambda (c) (get-text-property 0 'vulpea-note-id c))
+                            (vulpea-select-cache-candidates
+                             vulpea-find-default-filter))
+                           #'string<)
+                     '("mixed" "visible")))
+            ;; but they are still notes, with their backlinks
+            (should (vulpea-db-get-by-id "fragment"))
+            (should (vulpea-db-get-by-id "child"))
+            (should (equal (mapcar #'vulpea-note-id
+                                   (vulpea-db-query-by-links-some
+                                    '("fragment")))
+                           '("visible"))))
+        (vulpea-select-cache-drop)))))
+
 (provide 'user-guide-examples-test)
 ;;; user-guide-examples-test.el ends here

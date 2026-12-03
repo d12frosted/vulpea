@@ -237,6 +237,8 @@
 
 *Documentation*
 
+- [[https://github.com/d12frosted/vulpea/issues/597][vulpea#597]] The user guide shows how to keep notes in the database but out of =vulpea-find= and =vulpea-insert=: headings that carry an =ID= only so a link or an =org-transclusion= block can point at them, with titles that mean nothing out of context. =VULPEA_IGNORE= takes such a note out of the database and its backlinks with it, so the recipe uses the default filters instead: a tag predicate for =vulpea-find-default-filter= and =vulpea-insert-default-filter=, with =vulpea-select-cache-default-filters= on so both commands stay on the candidate cache (a custom candidates source would make them read every note on each call). The recipe is run by the tests straight from the guide. Thanks to @darcamo for the use case.
+
 - [[https://github.com/d12frosted/vulpea/discussions/599][vulpea#599]] The user guide shows how to pick a note type when =vulpea-find= or =vulpea-insert= creates a note, which is what =org-roam-capture-templates= users look for: one function for both commands, with the =org-capture= menu, template files and a title format per type. It replaces the "Quick Capture Integration" example, which created every note with the same fixed title and left the file behind when the capture was aborted. The recipe is run by the tests straight from the guide. Thanks to @mrsmond for asking and to @Mefamex for pointing at the right hook.
 
 - The comparison guide's performance section now quotes [[https://github.com/d12frosted/org-notes-bench][org-notes-bench]], a shared benchmark that runs org-roam, org-node, Supertag and vulpea on the same generated notes, instead of vulpea's own numbers only.
