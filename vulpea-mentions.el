@@ -229,6 +229,22 @@ a file-level id or a heading id."
   :type 'string
   :group 'vulpea-mentions)
 
+(defcustom vulpea-mentions-filter-functions nil
+  "List of filter functions run on mentions from one note to another.
+
+If any returns a non-nil value, then the mention is discarded.  Each
+function is called with a plist with the following properties:
+:source (the mentioning note), :target (the mentioned note),
+:context (the case-folded text on the matching line), and :dir (the
+direction of the mention, either the symbol `in' for incoming mentions
+or the symbol `out' for outgoing mentions).  :source can be nil when
+filtering outgoing mentions when the buffer contains no indexed notes.
+Please note that `vulpea-mentions-link' does not respect the filters.
+Filters run in a process sentinel, so they should be fast and do not
+depend on the current buffer."
+  :type 'hook
+  :group 'vulpea-mentions)
+
 ;;; Pure helpers
 
 (defun vulpea-mentions--note-terms (note)
@@ -1212,6 +1228,21 @@ are dropped."
              result-table)
     result))
 
+(defun vulpea-mentions--mention-filtered-p (source target hit dir)
+  "Return non-nil if a mention from SOURCE to TARGET is filtered out.
+
+HIT is a plist containing context about the mention.  See
+`vulpea-mentions--parse-rg-json' for more details.  DIR is the direction
+of the mention, either the symbol `in' for incoming mentions or the
+symbol `out' for outgoing mentions.  This function filters mentions
+using the filter functions in `vulpea-mentions-filter-functions'."
+  (run-hook-with-args-until-success
+   'vulpea-mentions-filter-functions
+   (list :source source
+         :target target
+         :context (plist-get hit :line-text)
+         :dir dir)))
+
 (defun vulpea-mentions--collect (output note own-path)
   "Collect unlinked mentions of NOTE from ripgrep OUTPUT.
 
@@ -1220,14 +1251,15 @@ whose mentioning note shares a name with NOTE (a title collision) are
 skipped too.  Hits in a file that holds at least one explicit link to
 NOTE are skipped as well: a link the database knows, or one ripgrep
 found in the text and the parser confirms (see
-`vulpea-mentions--text-links').
-Set `vulpea-mentions-exclude-linked' to nil to disable this behavior.
-Hits are skipped as well when NOTE ignores any note of the mentioning
-file through `vulpea-mentions-per-note-ignore-property-key', so which
-id of that file was written there does not matter.  The hits left are
-read in their files, and those whose title is not prose there are
-dropped, see `vulpea-mentions--keep-prose'.  Returns a list of plists
-with :note (the mentioning note), :path, :line, and :context."
+`vulpea-mentions--text-links').  Set `vulpea-mentions-exclude-linked' to
+nil to disable this behavior.  Hits are skipped as well when NOTE
+ignores any note of the mentioning file through
+`vulpea-mentions-per-note-ignore-property-key', so which id of that file
+was written there does not matter.  Remaining hits are then filtered by
+`vulpea-mentions-filter-functions'.  The hits left are read in their
+files, and those whose title is not prose there are dropped, see
+`vulpea-mentions--keep-prose'.  Returns a list of plists with :note (the
+mentioning note), :path, :line, and :context."
   (let* ((terms (vulpea-mentions--note-terms note))
          (path->notes (make-hash-table :test 'equal))
          (hits (vulpea-mentions--parse-rg-json output))
@@ -1252,7 +1284,9 @@ with :note (the mentioning note), :path, :line, and :context."
             (when (and mentioning
                        (not (vulpea-mentions--shares-name-p mentioning terms))
                        (not (vulpea-mentions--ignored-file-p
-                             path path->notes ignore-mention-ids)))
+                             path path->notes ignore-mention-ids))
+                       (not (vulpea-mentions--mention-filtered-p
+                             mentioning note hit 'in)))
               (push (cons hit
                           (list :note mentioning
                                 :path path
@@ -1388,6 +1422,9 @@ the search went on from the middle of a word.  Only a match of several
 words can do that, and a line holding one is read again by
 `vulpea-mentions--line-terms'.
 
+Remaining occurrences are filtered by
+`vulpea-mentions-filter-functions'.
+
 Returns a list of plists with :note (a candidate note to link to),
 :line, :context, and :matched (the text that matched)."
   (let ((id->note (make-hash-table :test 'equal))
@@ -1401,6 +1438,10 @@ Returns a list of plists with :note (a candidate note to link to),
         (scratch nil)
         (scratch-line 1)
         (longest nil)
+        (self-note (when self-ids
+                     (vulpea-mentions--file-note
+                      (vulpea-note-path (vulpea-db-get-by-id (car self-ids)))
+                      (make-hash-table :test 'equal))))
         (result nil))
     (cl-flet* ((resolve-note (id)
                  (let ((cached (gethash id id->note 'miss)))
@@ -1514,10 +1555,15 @@ Returns a list of plists with :note (a candidate note to link to),
                                 (matched (substring line
                                                     (car span) (cadr span))))
                       (dolist (cand notes)
-                        (push (list :note cand :line line-no
-                                    :context (string-trim line)
-                                    :matched matched)
-                              result))))))))
+                        (unless (vulpea-mentions--mention-filtered-p
+                                 self-note
+                                 cand
+                                 hit
+                                 'out)
+                          (push (list :note cand :line line-no
+                                      :context (string-trim line)
+                                      :matched matched)
+                                result)))))))))
         (when (buffer-live-p scratch)
           (kill-buffer scratch))))
     (nreverse result)))
@@ -1551,7 +1597,9 @@ already linking to NOTE (unless `vulpea-mentions-exclude-linked' is
 nil), and maps each remaining hit to the mentioning note.  When NOTE
 itself opts out of mention detection (see
 `vulpea-mentions-ignore-property-key'), no search runs at all and
-RESOLVE is called synchronously with nil.
+RESOLVE is called synchronously with nil.  More customized predicates
+implemented in `vulpea-mentions-filter-functions' are applied to further
+filter out mentions.
 
 A title counts where it is prose.  As a heading tag, a todo keyword or
 a date in a timestamp, in code, a source or example block, or a
@@ -1640,8 +1688,9 @@ aliases of the candidate notes (those kept by
 `vulpea-mentions-note-filter', file-level notes by default), drops
 occurrences inside an Org link or on an Org metadata line, ignores
 notes in the buffer's own file and notes the buffer already links
-to (unless `vulpea-mentions-exclude-linked' is nil), and maps each
-remaining match to the candidate note(s) it could link to.  The
+to (unless `vulpea-mentions-exclude-linked' is nil), maps each
+remaining match to the candidate note(s) it could link to, and drops
+any mention rejected by `vulpea-mentions-filter-functions'.  The
 buffer's live content is searched, so unsaved edits are included -
 both for the mentions and for the links that exclude them.
 
