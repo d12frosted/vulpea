@@ -6646,6 +6646,158 @@ link must not signal an error."
               (kill-buffer buf))
             (delete-file path)))))))
 
+(defmacro vulpea-test--with-backlink-files (target-content source-content &rest body)
+  "Index TARGET-CONTENT and SOURCE-CONTENT as two files, then run BODY.
+Each content is a format string taking the target id, which is
+\"bl-target-id\"; the source note id is \"bl-source-id\".  BODY sees
+`target-id', `source-id', `target-path' and `source-path'."
+  (declare (indent 2))
+  `(vulpea-test--with-temp-db
+     (vulpea-db)
+     (let* ((target-id "bl-target-id")
+            (source-id "bl-source-id")
+            (target-path (vulpea-test--create-temp-org-file
+                          (format ,target-content target-id)))
+            (source-path (vulpea-test--create-temp-org-file
+                          (format ,source-content target-id))))
+       (ignore source-id)
+       (unwind-protect
+           (progn
+             (vulpea-db-update-file target-path)
+             (vulpea-db-update-file source-path)
+             ,@body)
+         (dolist (path (list target-path source-path))
+           (when (file-exists-p path)
+             (when-let* ((buf (get-file-buffer path)))
+               (with-current-buffer buf (set-buffer-modified-p nil))
+               (kill-buffer buf))
+             (delete-file path)))))))
+
+(defconst vulpea-test--backlink-target
+  ":PROPERTIES:\n:ID: %s\n:END:\n#+TITLE: Target\n"
+  "Target note for the per-link backlink tests.")
+
+(defconst vulpea-test--backlink-datetree
+  (concat ":PROPERTIES:\n:ID: bl-source-id\n:END:\n#+TITLE: Journal\n\n"
+          "* 2026\n"
+          "** 2026-02 February\n"
+          "*** 2026-02-02 Monday\n"
+          "**** How reading changes the brain\n"
+          "Watched on [[id:%1$s][youtube]].\n"
+          "*** 2026-02-05 Thursday\n"
+          "**** Stop Writing Dead Programs\n"
+          "Also on [[id:%1$s][youtube]].\n"
+          "* Child note\n:PROPERTIES:\n:ID: bl-child-id\n:END:\n"
+          "Owned by the child: [[id:%1$s][youtube]].\n")
+  "Datetree source: two links in headings without an ID.
+A third link sits under a heading with an ID, so it belongs to that
+heading's note and not to the file.")
+
+(ert-deftest vulpea-find-backlink-offers-each-link ()
+  "A note with several links to the current note asks which one.
+Each candidate names the heading path of its link, in document
+order, and links owned by a child note are not offered."
+  (vulpea-test--with-backlink-files
+      vulpea-test--backlink-target vulpea-test--backlink-datetree
+    (let (prompts candidates)
+      (find-file target-path)
+      (cl-letf (((symbol-function 'vulpea-select-from)
+                 (lambda (&rest _) (vulpea-db-get-by-id source-id)))
+                ((symbol-function 'completing-read)
+                 (lambda (prompt collection &rest _)
+                   (push prompt prompts)
+                   (setq candidates (all-completions "" collection))
+                   (cadr candidates))))
+        (vulpea-find-backlink))
+      (should (equal (length prompts) 1))
+      (should (equal (length candidates) 2))
+      (should (string-prefix-p
+               "2026 / 2026-02 February / 2026-02-02 Monday / How reading changes the brain"
+               (nth 0 candidates)))
+      (should (string-prefix-p
+               "2026 / 2026-02 February / 2026-02-05 Thursday / Stop Writing Dead Programs"
+               (nth 1 candidates)))
+      (should (equal (buffer-file-name) source-path))
+      (should (looking-at-p (regexp-quote (format "[[id:%s]" target-id))))
+      (should (equal (org-get-heading t t t t) "Stop Writing Dead Programs")))))
+
+(ert-deftest vulpea-find-backlink-candidates-keep-document-order ()
+  "The per-link prompt does not re-sort its candidates."
+  (vulpea-test--with-backlink-files
+      vulpea-test--backlink-target vulpea-test--backlink-datetree
+    (let (metadata)
+      (find-file target-path)
+      (cl-letf (((symbol-function 'vulpea-select-from)
+                 (lambda (&rest _) (vulpea-db-get-by-id source-id)))
+                ((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (setq metadata (completion-metadata "" collection nil))
+                   (car (all-completions "" collection)))))
+        (vulpea-find-backlink))
+      (should (eq (completion-metadata-get metadata 'display-sort-function)
+                  #'identity)))))
+
+(ert-deftest vulpea-find-backlink-link-labels ()
+  "A link above the first heading is labeled with the note title.
+Two links on one line get distinct candidates."
+  (vulpea-test--with-backlink-files
+      vulpea-test--backlink-target
+      (concat ":PROPERTIES:\n:ID: bl-source-id\n:END:\n#+TITLE: Source\n\n"
+              "Intro [[id:%1$s][one]] and [[id:%1$s][two]].\n")
+    (let (candidates)
+      (find-file target-path)
+      (cl-letf (((symbol-function 'vulpea-select-from)
+                 (lambda (&rest _) (vulpea-db-get-by-id source-id)))
+                ((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (setq candidates (all-completions "" collection))
+                   (cadr candidates))))
+        (vulpea-find-backlink))
+      (should (equal (length candidates) 2))
+      (should-not (equal (nth 0 candidates) (nth 1 candidates)))
+      (should (string-prefix-p "Source" (nth 0 candidates)))
+      (should (string-match-p "Intro one and two" (nth 0 candidates)))
+      (should (looking-at-p (regexp-quote (format "[[id:%s][two]]" target-id)))))))
+
+(ert-deftest vulpea-find-backlink-choose-link-off ()
+  "With `vulpea-find-backlink-choose-link' nil, land on the first link."
+  (vulpea-test--with-backlink-files
+      vulpea-test--backlink-target vulpea-test--backlink-datetree
+    (find-file target-path)
+    (cl-letf (((symbol-function 'vulpea-select-from)
+               (lambda (&rest _) (vulpea-db-get-by-id source-id)))
+              ((symbol-function 'completing-read)
+               (lambda (&rest _) (error "Unexpected prompt"))))
+      (let ((vulpea-find-backlink-choose-link nil))
+        (vulpea-find-backlink)))
+    (should (equal (buffer-file-name) source-path))
+    (should (looking-at-p (regexp-quote (format "[[id:%s]" target-id))))
+    (should (equal (org-get-heading t t t t) "How reading changes the brain"))))
+
+(ert-deftest vulpea-find-backlink-stale-positions ()
+  "Positions that no longer hold the link are not offered.
+When the file changed since the last sync and none of the stored
+positions match, point lands on the first link found in the note."
+  (vulpea-test--with-backlink-files
+      vulpea-test--backlink-target vulpea-test--backlink-datetree
+    ;; Shift every link after the sync
+    (let ((content (with-temp-buffer
+                     (insert-file-contents source-path)
+                     (buffer-string))))
+      (with-temp-file source-path
+        (insert (replace-regexp-in-string
+                 "#\\+TITLE: Journal\n" "#+TITLE: Journal\n\nNew paragraph.\n"
+                 content))))
+    (find-file target-path)
+    (cl-letf (((symbol-function 'vulpea-select-from)
+               (lambda (&rest _) (vulpea-db-get-by-id source-id)))
+              ((symbol-function 'completing-read)
+               (lambda (&rest _) (error "Unexpected prompt"))))
+      (vulpea-find-backlink))
+    (should (equal (buffer-file-name) source-path))
+    (should (looking-at-p (regexp-quote (format "[[id:%s]" target-id))))
+    (should (equal (org-get-heading t t t t) "How reading changes the brain"))))
+
 ;;; Customization Tests
 
 (defconst vulpea-test--customizable-variables

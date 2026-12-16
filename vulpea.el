@@ -1233,6 +1233,20 @@ and its aliases are not matchable during completion."
   :type 'boolean
   :group 'vulpea)
 
+(defcustom vulpea-find-backlink-choose-link t
+  "Whether `vulpea-find-backlink' prompts for the link to land on.
+
+When the selected note links to the current note more than once,
+the command prompts again with one candidate per link, in document
+order.  A candidate names the outline path of the heading the link
+sits under, followed by the text of its line.  This is how you get
+to a particular link when one file links to the current note from
+many headings without an ID, as a journal or a datetree does.
+
+When nil, point lands on the first link in the selected note."
+  :type 'boolean
+  :group 'vulpea)
+
 (defcustom vulpea-find-default-filter nil
   "Default filter to use in `vulpea-find'."
   :type '(choice (const :tag "No filter" nil) function)
@@ -1646,10 +1660,12 @@ for the original title and once for each alias."
 (defun vulpea-find-backlink ()
   "Select and find a note linked to current note.
 
-Point lands on the first link pointing back to the current note,
-so you see the mention itself instead of the beginning of the
-selected note. When the link cannot be found in the buffer (e.g.
-the file changed since the last sync), point stays at the note."
+Point lands on the link pointing back to the current note, so you
+see the mention itself instead of the beginning of the selected
+note.  When the selected note has several such links, you pick one
+of them, see `vulpea-find-backlink-choose-link'.  When the link
+cannot be found in the buffer (e.g. the file changed since the last
+sync), point stays at the note."
   (interactive)
   (let* ((id (or (org-entry-get nil "ID" t)
                  (user-error "Current location has no ID property")))
@@ -1665,14 +1681,108 @@ the file changed since the last sync), point stays at the note."
                                     :expand-aliases vulpea-find-backlink-expand-aliases)))
       (when (vulpea-note-id note)
         (vulpea-visit note)
-        ;; Land on the link itself rather than the beginning of the
-        ;; note.  The id ends at the bracket or at the "::" of a
-        ;; search option.
-        (when (re-search-forward
-               (format "\\[\\[id:%s\\(?:[]\\[]\\|::\\)" (regexp-quote id))
-               nil t)
-          (goto-char (match-beginning 0))
-          (vulpea--show-context))))))
+        (vulpea--goto-backlink note id)))))
+
+(defun vulpea--goto-backlink (note id)
+  "Move point to a link from NOTE to ID in the current buffer.
+
+Point is expected at the beginning of NOTE.  When NOTE has several
+links to ID, the user picks one, unless
+`vulpea-find-backlink-choose-link' is nil.  When no stored link
+position matches the buffer, fall back to the first link to ID
+after point, and leave point alone when there is none."
+  (let* ((positions (vulpea--backlink-positions note id))
+         (pos (cond
+               ((null positions) nil)
+               ((or (null (cdr positions))
+                    (not vulpea-find-backlink-choose-link))
+                (car positions))
+               (t (vulpea--read-backlink-position
+                   (vulpea--backlink-candidates note positions))))))
+    (cond
+     (pos
+      (unless (<= (point-min) pos (point-max))
+        (widen))
+      (goto-char pos)
+      (vulpea--show-context))
+     ;; The id ends at the bracket or at the "::" of a search option.
+     ((re-search-forward
+       (format "\\[\\[id:%s\\(?:[]\\[]\\|::\\)" (regexp-quote id))
+       nil t)
+      (goto-char (match-beginning 0))
+      (vulpea--show-context)))))
+
+(defun vulpea--backlink-positions (note id)
+  "Return the positions of links from NOTE to ID, in document order.
+
+Positions come from the database, so links under headings without
+an ID are included and links owned by a child note are not.  A
+position that does not start a link to ID in the current buffer,
+because the file changed since the last sync, is dropped."
+  (let ((re (format "\\(?:\\[\\[\\)?id:%s\\(?:::\\|[^[:alnum:]_-]\\|\\'\\)"
+                    (regexp-quote id)))
+        (positions
+         (delete-dups
+          (sort
+           (delq nil
+                 (mapcar (lambda (link)
+                           (and (equal (plist-get link :type) "id")
+                                (equal (plist-get link :dest) id)
+                                (plist-get link :pos)))
+                         (vulpea-db-query-links-from (vulpea-note-id note))))
+           #'<))))
+    (org-with-wide-buffer
+     (seq-filter (lambda (pos)
+                   (and (<= (point-min) pos (point-max))
+                        (progn (goto-char pos)
+                               (looking-at-p re))))
+                 positions))))
+
+(defun vulpea--backlink-candidates (note positions)
+  "Return completion candidates for link POSITIONS in NOTE.
+
+Each candidate is a cons of a label and a position.  The label is
+the outline path at the position (the note title above the first
+heading), followed by the text of the line with links shown by
+their descriptions.  Labels that would repeat get a counter."
+  (let ((seen (make-hash-table :test 'equal))
+        (title (or (vulpea-note-title note)
+                   (file-name-nondirectory (vulpea-note-path note))))
+        result)
+    (org-with-wide-buffer
+     (dolist (pos positions)
+       (goto-char pos)
+       (let* ((path (if (org-before-first-heading-p)
+                        (list title)
+                      (org-get-outline-path t)))
+              (line (string-trim
+                     (org-link-display-format
+                      (buffer-substring-no-properties
+                       (line-beginning-position) (line-end-position)))))
+              (line (if (org-at-heading-p)
+                        (string-trim-left line "\\*+[ \t]*")
+                      line))
+              (label (concat (string-join path " / ")
+                             (unless (string-empty-p line)
+                               (concat ": " (propertize line 'face 'shadow)))))
+              (count (puthash label (1+ (gethash label seen 0)) seen)))
+         (push (cons (if (> count 1) (format "%s <%d>" label count) label)
+                     pos)
+               result))))
+    (nreverse result)))
+
+(defun vulpea--read-backlink-position (candidates)
+  "Prompt for one of CANDIDATES and return its position.
+
+CANDIDATES are conses of a label and a position, offered in the
+given order."
+  (let* ((table (lambda (string pred action)
+                  (if (eq action 'metadata)
+                      '(metadata (display-sort-function . identity)
+                                 (cycle-sort-function . identity))
+                    (complete-with-action action candidates string pred))))
+         (choice (completing-read "Link: " table nil t)))
+    (cdr (assoc choice candidates))))
 
 
 
