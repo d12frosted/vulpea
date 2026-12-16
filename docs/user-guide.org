@@ -100,6 +100,15 @@ M-x vulpea-find-backlink
 
 This is useful for discovering connections - seeing what other notes reference the one you're viewing. After you select a note, point lands on the link pointing back to the current note, so you see the mention in its context instead of the beginning of the note.
 
+When the selected note links to the current one more than once, a second prompt lists each link in document order, labeled by the outline path of the heading it sits under and the text of its line. Links count toward the nearest note even when the heading they sit under has no ID, so a journal or a datetree file that links to the current note from many entries shows up once in the first prompt, and the second prompt gets you to the right entry:
+
+#+begin_example
+2026 / 2026-02 February / 2026-02-02 Monday / How reading changes the brain: Watched on youtube.
+2026 / 2026-02 February / 2026-02-05 Thursday / Stop Writing Dead Programs: Also on youtube.
+#+end_example
+
+Set =vulpea-find-backlink-choose-link= to =nil= to skip the second prompt and land on the first link.
+
 If a note that links to the current one has aliases, it appears in the candidate list several times: once under its primary title, and once for each alias. Set =vulpea-find-backlink-expand-aliases= to =nil= to list every backlink exactly once instead, which keeps the list short when you browse backlinks by stepping through them rather than by typing. Aliases are then not matchable here, so a backlink can only be reached by its primary title.
 
 ** Customizing How Notes Are Displayed
