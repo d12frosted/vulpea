@@ -538,6 +538,46 @@ listed id the same way and returns the notes, one per file, dropping
 ids that no longer belong to any note. This is what an ignore list in
 a UI shows next to the mentions.
 
+=vulpea-mentions-filter-functions= is a list of functions that lets
+users define their custom mention filters. A filter function takes a
+property list as its sole argument. The property list contains the
+following fields:
+
++ =:source= is the mentioning note. This can be =nil= for outgoing
+  mentions from a buffer containing no indexed notes.
++ =:target= is the mentioned note.
++ =:context= is the text of the line containing the mention.
++ =:matched= is a list of strings. For incoming mentions, its elements
+  are the submatches returned by =rg=. For outgoing mentions, it
+  contains a single element, the substring of the line considered a
+  mention.
++ =:dir= is the direction of the mention. It is the symbol =in= for
+  incoming mentions and the symbol =out= for outgoing mentions.
+
+If any filter function returns =nil=, the mention is dropped. However,
+=vulpea-mentions-link= does not query those filter functions at all.
+
+Here is a sample filter function that filters a mention if the source
+note and target note do not share common tags:
+
+#+begin_src emacs-lisp
+  (defun vulpea-mentions-filter-common-tag (mention)
+    "Filter mentions if the source and target note have no common tags."
+    (let ((source (plist-get mention :source))
+          (target (plist-get mention :target)))
+      (if (not source)
+          t
+        (let ((source-tags (vulpea-note-tags source))
+              (target-tags (vulpea-note-tags target)))
+          (seq-intersection source-tags target-tags)))))
+
+  (add-hook 'vulpea-mentions-filter-functions #'vulpea-mentions-filter-common-tag)
+#+end_src
+
+Please note that the filter functions are executed in a process
+sentinel, so they should be fast and not depend on anything from the
+current buffer, for example, a buffer local variable.
+
 Matching is script-aware. Titles in scripts that separate words with
 spaces (Latin, Cyrillic, ...) match only as standalone words: =art=
 does not match inside =smart=. Titles in scripts without word
