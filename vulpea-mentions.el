@@ -229,6 +229,25 @@ a file-level id or a heading id."
   :type 'string
   :group 'vulpea-mentions)
 
+(defcustom vulpea-mentions-filter-functions nil
+  "List of filter functions run on mentions from one note to another.
+
+If any returns a nil value, then the mention is discarded.  Each
+function is called with a plist with the following properties:
+:source (the mentioning note), :target (the mentioned note),
+:context (the text on the matching line), :matched (a list of strings,
+for incoming mentions, the elements are the submatches returned by rg;
+for outgoing mentions, there is only one element, the substring
+considered a mention), and :dir (the direction of the mention, either
+the symbol `in' for incoming mentions or the symbol `out' for outgoing
+mentions).  :source can be nil when filtering outgoing mentions when the
+buffer contains no indexed notes.  Please note that
+`vulpea-mentions-link' does not respect the filters.  Filters run in a
+process sentinel, so they should be fast and do not depend on the
+current buffer."
+  :type 'hook
+  :group 'vulpea-mentions)
+
 ;;; Pure helpers
 
 (defun vulpea-mentions--note-terms (note)
@@ -1212,6 +1231,24 @@ are dropped."
              result-table)
     result))
 
+(defun vulpea-mentions--mention-filtered-p (source target dir context matched)
+  "Return non-nil if a mention from SOURCE to TARGET is filtered out.
+
+DIR is the direction of the mention, either the symbol `in' for incoming
+mentions or the symbol `out' for outgoing mentions.  CONTEXT is the line
+text of the mention.  MATCHED is a list of strings.  For incoming
+mentions, the elements are the submatches returned by rg.  For outgoing
+mentions, the only element is the substring considered mention.  This
+function filters mentions using the filter functions in
+`vulpea-mentions-filter-functions'."
+  (not (run-hook-with-args-until-failure
+        'vulpea-mentions-filter-functions
+        (list :source source
+              :target target
+              :matched matched
+              :context context
+              :dir dir))))
+
 (defun vulpea-mentions--collect (output note own-path)
   "Collect unlinked mentions of NOTE from ripgrep OUTPUT.
 
@@ -1220,14 +1257,15 @@ whose mentioning note shares a name with NOTE (a title collision) are
 skipped too.  Hits in a file that holds at least one explicit link to
 NOTE are skipped as well: a link the database knows, or one ripgrep
 found in the text and the parser confirms (see
-`vulpea-mentions--text-links').
-Set `vulpea-mentions-exclude-linked' to nil to disable this behavior.
-Hits are skipped as well when NOTE ignores any note of the mentioning
-file through `vulpea-mentions-per-note-ignore-property-key', so which
-id of that file was written there does not matter.  The hits left are
-read in their files, and those whose title is not prose there are
-dropped, see `vulpea-mentions--keep-prose'.  Returns a list of plists
-with :note (the mentioning note), :path, :line, and :context."
+`vulpea-mentions--text-links').  Set `vulpea-mentions-exclude-linked' to
+nil to disable this behavior.  Hits are skipped as well when NOTE
+ignores any note of the mentioning file through
+`vulpea-mentions-per-note-ignore-property-key', so which id of that file
+was written there does not matter.  Remaining hits are then filtered by
+`vulpea-mentions-filter-functions'.  The hits left are read in their
+files, and those whose title is not prose there are dropped, see
+`vulpea-mentions--keep-prose'.  Returns a list of plists with :note (the
+mentioning note), :path, :line, and :context."
   (let* ((terms (vulpea-mentions--note-terms note))
          (path->notes (make-hash-table :test 'equal))
          (hits (vulpea-mentions--parse-rg-json output))
@@ -1252,7 +1290,11 @@ with :note (the mentioning note), :path, :line, and :context."
             (when (and mentioning
                        (not (vulpea-mentions--shares-name-p mentioning terms))
                        (not (vulpea-mentions--ignored-file-p
-                             path path->notes ignore-mention-ids)))
+                             path path->notes ignore-mention-ids))
+                       (not (vulpea-mentions--mention-filtered-p
+                             mentioning note 'in
+                             line-text
+                             (plist-get hit :matched))))
               (push (cons hit
                           (list :note mentioning
                                 :path path
@@ -1348,9 +1390,9 @@ TEXT."
       (when pos
         (substring text pos (string-search "\n" text pos))))))
 
-(defun vulpea-mentions--collect-outgoing (output text dict self-ids linked-ids
-                                                &optional before after
-                                                directory)
+(defun vulpea-mentions--collect-outgoing
+    (output text dict self-note self-ids linked-ids
+            &optional before after directory)
   "Collect outgoing unlinked mentions from ripgrep OUTPUT over one buffer.
 
 TEXT is the text of the buffer.  OUTPUT comes from searching the
@@ -1360,13 +1402,15 @@ mention quotes is read back from TEXT, where a line keeps its number
 and a match its position.
 
 DICT maps a case-folded title/alias to candidate note ids (see
-`vulpea-mentions--title-dictionary').  SELF-IDS are the note ids in the
-buffer's own file, excluded as candidates.  If one of SELF-IDS are
-explicitly ignored by the mentioned note, then the mention will be
-dropped (see `vulpea-mentions-per-note-ignore-property-key').
-LINKED-IDS is a hash table keyed by the note ids the buffer already
-links to (see `vulpea-mentions--buffer-link-ids'); candidates found in
-it are dropped.  Pass an empty table to keep them all.
+`vulpea-mentions--title-dictionary').  SELF-NOTE is the source note of
+the outgoing mentions, which could be nil if the buffer does not contain
+any indexed note.  SELF-IDS are the note ids in the buffer's own file,
+excluded as candidates.  If one of SELF-IDS are explicitly ignored by
+the mentioned note, then the mention will be dropped (see
+`vulpea-mentions-per-note-ignore-property-key').  LINKED-IDS is a hash
+table keyed by the note ids the buffer already links to (see
+`vulpea-mentions--buffer-link-ids'); candidates found in it are dropped.
+Pass an empty table to keep them all.
 
 An occurrence that is not prose is dropped as well (see
 `vulpea-mentions--prose-p'), which covers one inside a link that wraps
@@ -1387,6 +1431,9 @@ anything starting inside it (\"red\", a mention in its own right), and
 the search went on from the middle of a word.  Only a match of several
 words can do that, and a line holding one is read again by
 `vulpea-mentions--line-terms'.
+
+Remaining occurrences are filtered by
+`vulpea-mentions-filter-functions'.
 
 Returns a list of plists with :note (a candidate note to link to),
 :line, :context, and :matched (the text that matched)."
@@ -1514,10 +1561,14 @@ Returns a list of plists with :note (a candidate note to link to),
                                 (matched (substring line
                                                     (car span) (cadr span))))
                       (dolist (cand notes)
-                        (push (list :note cand :line line-no
-                                    :context (string-trim line)
-                                    :matched matched)
-                              result))))))))
+                        (unless (vulpea-mentions--mention-filtered-p
+                                 self-note cand 'out
+                                 line
+                                 (list matched))
+                          (push (list :note cand :line line-no
+                                      :context (string-trim line)
+                                      :matched matched)
+                                result)))))))))
         (when (buffer-live-p scratch)
           (kill-buffer scratch))))
     (nreverse result)))
@@ -1551,7 +1602,9 @@ already linking to NOTE (unless `vulpea-mentions-exclude-linked' is
 nil), and maps each remaining hit to the mentioning note.  When NOTE
 itself opts out of mention detection (see
 `vulpea-mentions-ignore-property-key'), no search runs at all and
-RESOLVE is called synchronously with nil.
+RESOLVE is called synchronously with nil.  More customized predicates
+implemented in `vulpea-mentions-filter-functions' are applied to further
+filter out mentions.
 
 A title counts where it is prose.  As a heading tag, a todo keyword or
 a date in a timestamp, in code, a source or example block, or a
@@ -1640,8 +1693,9 @@ aliases of the candidate notes (those kept by
 `vulpea-mentions-note-filter', file-level notes by default), drops
 occurrences inside an Org link or on an Org metadata line, ignores
 notes in the buffer's own file and notes the buffer already links
-to (unless `vulpea-mentions-exclude-linked' is nil), and maps each
-remaining match to the candidate note(s) it could link to.  The
+to (unless `vulpea-mentions-exclude-linked' is nil), maps each
+remaining match to the candidate note(s) it could link to, and drops
+any mention rejected by `vulpea-mentions-filter-functions'.  The
 buffer's live content is searched, so unsaved edits are included -
 both for the mentions and for the links that exclude them.
 
@@ -1683,9 +1737,15 @@ target a specific buffer."
       nil)
      (t
       (let* ((file (and buffer-file-name (expand-file-name buffer-file-name)))
-             (self-ids (when file
-                         (mapcar #'vulpea-note-id
-                                 (vulpea-db-query-by-file-path file))))
+             (self-note nil)
+             (self-ids (when-let* ((file)
+                                   (notes (vulpea-db-query-by-file-path file)))
+                         (setq self-note (or
+                                          (seq-find (lambda (n)
+                                                      (eq (vulpea-note-level n) 0))
+                                                    notes)
+                                          (car notes)))
+                         (mapcar #'vulpea-note-id notes)))
              (dict-terms (vulpea-mentions--title-dictionary))
              (dict (car dict-terms))
              (terms (cdr dict-terms))
@@ -1772,7 +1832,8 @@ target a specific buffer."
                                      (condition-case err
                                          (funcall resolve
                                                   (vulpea-mentions--collect-outgoing
-                                                   output text dict self-ids linked-ids
+                                                   output text dict self-note
+                                                   self-ids linked-ids
                                                    before after directory))
                                        (error
                                         (funcall reject (error-message-string err)))))
@@ -1833,7 +1894,9 @@ moved since the search does not get the link put on its neighbor.
 
 Nothing is linked, and 0 returned, when there is no such line, when it
 holds no mention of NOTE, or when BUFFER is not in Org mode: only the
-Org parser can tell prose from syntax.
+Org parser can tell prose from syntax.  Note that this function does not
+respect `vulpea-mentions-filter-functions'.  It links all mentions of
+NOTE on the line, including filtered ones.
 
 The buffer is edited and not saved.  The search for the mentions of a
 note reads files, so it goes on listing the mention until the buffer

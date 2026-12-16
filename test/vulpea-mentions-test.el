@@ -1140,6 +1140,7 @@ Ripgrep reads the case-folded text, so that is what the event quotes."
     (vulpea-test--insert-test-note "self" "Diary" :path "/n/diary.org")
     (let* ((dict (car (vulpea-mentions--title-dictionary)))
            (self-ids '("self"))
+           (self-note (vulpea-db-get-by-id "self"))
            (text (concat "#+title: Merlot\n"
                          "had some Cabernet\n"
                          "see [[id:cab][Cabernet]]\n"
@@ -1159,10 +1160,10 @@ Ripgrep reads the case-folded text, so that is what the event quotes."
                                  result)))
            (linked-ids (funcall build-linked-ids)))
       (let ((mentions (vulpea-mentions--collect-outgoing
-                       output text dict self-ids linked-ids)))
+                       output text dict self-note self-ids linked-ids)))
         (should (= (length mentions) 0)))
       (let ((mentions (vulpea-mentions--collect-outgoing
-                       output text dict self-ids (make-hash-table :test 'equal))))
+                       output text dict self-note self-ids (make-hash-table :test 'equal))))
         (should (= (length mentions) 1))
         (should (equal (vulpea-note-id (plist-get (car mentions) :note)) "cab"))
         ;; quoted from the text, not from ripgrep's folded copy of it
@@ -1188,7 +1189,7 @@ Ripgrep reads the case-folded text, so that is what the event quotes."
                "Cabernet]] and Merlot" '("Cabernet")))
       (should (equal (mapcar (lambda (m) (plist-get m :matched))
                              (vulpea-mentions--collect-outgoing
-                              output text dict nil none))
+                              output text dict nil nil none))
                      '("Merlot"))))))
 
 (ert-deftest vulpea-mentions--collect-outgoing-decides-ignore-once-per-candidate ()
@@ -1222,9 +1223,164 @@ process sentinel, after the search itself had finished in 0.1 s."
                     (cl-incf calls)
                     (apply orig args))))
         (let ((mentions (vulpea-mentions--collect-outgoing
-                         output text dict self-ids (make-hash-table :test 'equal))))
+                         output text dict nil self-ids (make-hash-table :test 'equal))))
           (should (= (length mentions) 200))
           (should (= calls 2)))))))
+
+(ert-deftest vulpea-mentions-filter-functions-filter-incoming ()
+  "Incoming mentions rejected by a filter are dropped; others are kept."
+  (vulpea-test--require-rg)
+  (vulpea-test--with-temp-db-and-files
+      `((:name "target.org"
+         :content ,(concat ":PROPERTIES:\n:ID: target\n:END:\n"
+                           "#+title: Cabernet\n"))
+        (:name "tasting.org"
+         :content ,(concat ":PROPERTIES:\n:ID: tasting\n:END:\n"
+                           "#+title: Tasting\n\n"
+                           "A lovely Cabernet.\n"))
+        (:name "notes.org"
+         :content ,(concat ":PROPERTIES:\n:ID: notes\n:END:\n"
+                           "#+title: Notes\n\n"
+                           "Cabernet at dinner.\n")))
+    (let ((vulpea-mentions-filter-functions
+           (list (lambda (args)
+                   (not (string-match-p "lovely"
+                                        (plist-get args :context)))))))
+      (let ((mentions
+             (vulpea-mentions-test--collect-incoming-mentions-for-note
+              "target")))
+        (should (= (length mentions) 1))
+        (should (equal (vulpea-note-id (plist-get (car mentions) :note))
+                       "notes"))
+        (should (equal (plist-get (car mentions) :context)
+                       "Cabernet at dinner."))))))
+
+(ert-deftest vulpea-mentions-filter-functions-filter-outgoing ()
+  "Outgoing mentions rejected by a filter are dropped; others are kept."
+  (vulpea-test--require-rg)
+  (vulpea-test--with-temp-db-and-files
+      `((:name "cab.org"
+         :content ,(concat ":PROPERTIES:\n:ID: cab\n:END:\n"
+                           "#+title: Cabernet\n"))
+        (:name "merlot.org"
+         :content ,(concat ":PROPERTIES:\n:ID: merlot\n:END:\n"
+                           "#+title: Merlot\n"))
+        (:name "diary.org"
+         :content ,(concat ":PROPERTIES:\n:ID: diary\n:END:\n"
+                           "#+title: Diary\n\n"
+                           "Cabernet and Merlot\n"
+                           "Then Cabernet again.\n")))
+    (let ((vulpea-mentions-filter-functions
+           (list (lambda (args)
+                   (not (equal (vulpea-note-id (plist-get args :target))
+                               "merlot"))))))
+      (let ((mentions
+             (vulpea-mentions-test--collect-outgoing-mentions-for-note
+              "diary")))
+        (should (= (length mentions) 2))
+        (should (seq-every-p
+                 (lambda (m)
+                   (equal (vulpea-note-id (plist-get m :note)) "cab"))
+                 mentions))))))
+
+(ert-deftest vulpea-mentions-filter-functions-arguments-incoming ()
+  "An incoming filter receives every argument with the expected value."
+  (vulpea-test--require-rg)
+  (vulpea-test--with-temp-db-and-files
+      `((:name "target.org"
+         :content ,(concat ":PROPERTIES:\n:ID: target\n:ALIASES: Cab\n:END:\n"
+                           "#+title: Cabernet\n"))
+        (:name "tasting.org"
+         :content ,(concat ":PROPERTIES:\n:ID: mentioner\n:END:\n"
+                           "#+title: Tasting\n\n"
+                           "  We poured CABERNET and Cab tonight.  \n")))
+    (let* ((line "  We poured CABERNET and Cab tonight.  ")
+           (captured nil)
+           (vulpea-mentions-filter-functions
+            (list (lambda (args)
+                    (setq captured args)
+                    t)))
+           (mentions
+            (vulpea-mentions-test--collect-incoming-mentions-for-note
+             "target")))
+      (should (= (length mentions) 1))
+      (should captured)
+      (should (equal (vulpea-note-id (plist-get captured :source))
+                     "mentioner"))
+      (should (equal (vulpea-note-id (plist-get captured :target)) "target"))
+      (should (equal (plist-get captured :context) line))
+      (should (equal (plist-get captured :matched) '("CABERNET" "Cab")))
+      (should (eq (plist-get captured :dir) 'in)))))
+
+(ert-deftest vulpea-mentions-filter-functions-arguments-outgoing ()
+  "An outgoing filter receives every argument with the expected value."
+  (vulpea-test--require-rg)
+  (vulpea-test--with-temp-db-and-files
+      `((:name "cab.org"
+         :content ,(concat ":PROPERTIES:\n:ID: cab\n:END:\n"
+                           "#+title: Cabernet\n"))
+        (:name "diary.org"
+         :content ,(concat ":PROPERTIES:\n:ID: self\n:END:\n"
+                           "#+title: Diary\n\n"
+                           "  We poured CABERNET tonight.  \n")))
+    (let* ((line "  We poured CABERNET tonight.  ")
+           (captured nil)
+           (vulpea-mentions-filter-functions
+            (list (lambda (args)
+                    (setq captured args)
+                    t)))
+           (mentions
+            (vulpea-mentions-test--collect-outgoing-mentions-for-note
+             "self")))
+      (should (= (length mentions) 1))
+      (should captured)
+      (should (equal (vulpea-note-id (plist-get captured :source)) "self"))
+      (should (equal (vulpea-note-id (plist-get captured :target)) "cab"))
+      (should (equal (plist-get captured :context) line))
+      (should (equal (plist-get captured :matched) '("CABERNET")))
+      (should (eq (plist-get captured :dir) 'out)))))
+
+(ert-deftest vulpea-mentions-filter-functions-run-until-one-rejects ()
+  "Every filter must return non-nil, and a rejection stops the rest."
+  ;; No filters means nothing is filtered out.
+  (let ((vulpea-mentions-filter-functions nil))
+    (should-not (vulpea-mentions--mention-filtered-p
+                 nil nil 'out "line" '("match"))))
+  ;; Every filter returning non-nil keeps the mention.
+  (let ((vulpea-mentions-filter-functions
+         (list (lambda (_) t) (lambda (_) t))))
+    (should-not (vulpea-mentions--mention-filtered-p
+                 nil nil 'out "line" '("match"))))
+  ;; One nil rejects the mention.
+  (let ((vulpea-mentions-filter-functions
+         (list (lambda (_) t) (lambda (_) nil))))
+    (should (vulpea-mentions--mention-filtered-p
+             nil nil 'out "line" '("match"))))
+  ;; Filters after the rejecting one are not called.
+  (let* ((calls nil)
+         (vulpea-mentions-filter-functions
+          (list (lambda (_) (push 'first calls) t)
+                (lambda (_) (push 'second calls) nil)
+                (lambda (_) (push 'third calls) t))))
+    (should (vulpea-mentions--mention-filtered-p
+             nil nil 'in "line" '("match")))
+    (should (equal (nreverse calls) '(first second)))))
+
+(ert-deftest vulpea-mentions-filter-functions-ignored-by-link ()
+  "`vulpea-mentions-link' links mentions regardless of the filters."
+  (let ((called nil)
+        (vulpea-mentions-filter-functions
+         (list (lambda (_)
+                 (setq called t)
+                 nil))))
+    (with-temp-buffer
+      (insert "We drank Cabernet tonight.\n")
+      (delay-mode-hooks (org-mode))
+      (let ((note (make-vulpea-note :id "cab" :title "Cabernet")))
+        (should (= (vulpea-mentions-link (current-buffer) 1 note) 1))
+        (should (equal (buffer-string)
+                       "We drank [[id:cab][Cabernet]] tonight.\n"))
+        (should-not called)))))
 
 (ert-deftest vulpea-mentions--compound-p ()
   "A term is compound when a word boundary falls inside it."
