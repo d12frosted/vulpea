@@ -1531,7 +1531,7 @@ Optional: HEAD, META (alist), TAGS (list), PROPERTIES (alist)."
       (list (format "#+title: %s" title)))
     (when tags
       (list (concat "#+filetags: :"
-                    (string-join tags ":")
+                    (string-join (vulpea-buffer--sort-tags tags) ":")
                     ":")))
     (when head (list head))
     (when meta
@@ -1965,7 +1965,9 @@ BODY is optional body text after the property drawer."
                   " "
                   title
                   (when tags
-                    (concat " :" (string-join tags ":") ":"))))
+                    (concat " :"
+                            (string-join (vulpea-buffer--sort-tags tags) ":")
+                            ":"))))
     ;; Property drawer
     (list ":PROPERTIES:"
           (format org-property-format ":ID:" id))

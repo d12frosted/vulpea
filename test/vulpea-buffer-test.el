@@ -1473,6 +1473,69 @@ It rewrites the genuine filetags and leaves the quoted example alone."
    (goto-char (point-min))
    (should (equal (vulpea-buffer-tags-get) '("newtag")))))
 
+;;; Tag sorting tests
+;; https://github.com/d12frosted/vulpea/issues/607
+
+(ert-deftest vulpea-buffer-tags-set-file-keeps-order-without-sort-function ()
+  "With `org-tags-sort-function' nil, filetags keep the given order.
+This matches `org-set-tags', which does not sort by default."
+  (let ((org-tags-sort-function nil))
+    (vulpea-buffer-test--with-temp-buffer
+     "#+title: Test\n"
+     (goto-char (point-min))
+     (vulpea-buffer-tags-set "beta" "alpha" "gamma")
+     (should (string-match-p "#\\+filetags: :beta:alpha:gamma:"
+                             (buffer-string))))))
+
+(ert-deftest vulpea-buffer-tags-set-file-respects-sort-function ()
+  "Filetags are sorted by `org-tags-sort-function' when it is set."
+  (let ((org-tags-sort-function #'org-string<))
+    (vulpea-buffer-test--with-temp-buffer
+     "#+title: Test\n"
+     (goto-char (point-min))
+     (vulpea-buffer-tags-set "beta" "alpha" "gamma")
+     (should (string-match-p "#\\+filetags: :alpha:beta:gamma:"
+                             (buffer-string))))))
+
+(ert-deftest vulpea-buffer-tags-add-file-respects-sort-function ()
+  "Adding a filetag re-sorts the whole list."
+  (let ((org-tags-sort-function #'org-string<))
+    (vulpea-buffer-test--with-temp-buffer
+     "#+title: Test\n#+filetags: :beta:delta:\n"
+     (goto-char (point-min))
+     (vulpea-buffer-tags-add '("alpha" "gamma"))
+     (should (string-match-p "#\\+filetags: :alpha:beta:delta:gamma:"
+                             (buffer-string))))))
+
+(ert-deftest vulpea-buffer-tags-set-file-respects-sort-function-list ()
+  "A list of sort functions is honoured, as in Org 9.8 and later."
+  (skip-unless (fboundp 'org-tags-sort))
+  (let ((org-tags-sort-function (list #'org-string>)))
+    (vulpea-buffer-test--with-temp-buffer
+     "#+title: Test\n"
+     (goto-char (point-min))
+     (vulpea-buffer-tags-set "beta" "alpha" "gamma")
+     (should (string-match-p "#\\+filetags: :gamma:beta:alpha:"
+                             (buffer-string))))))
+
+(ert-deftest vulpea-buffer-sort-tags-without-org-tags-sort ()
+  "Before Org 9.8 the sort function is used as the comparator directly."
+  (let ((org-tags-sort-function #'org-string<))
+    (cl-letf (((symbol-function 'org-tags-sort) nil))
+      (should-not (fboundp 'org-tags-sort))
+      (should (equal (vulpea-buffer--sort-tags '("beta" "alpha" "gamma"))
+                     '("alpha" "beta" "gamma"))))))
+
+(ert-deftest vulpea-buffer-tags-set-heading-respects-sort-function ()
+  "Heading tags are sorted the same way as filetags."
+  (let ((org-tags-sort-function #'org-string<))
+    (vulpea-buffer-test--with-temp-buffer
+     "#+title: Test\n\n* Heading\n"
+     (goto-char (point-max))
+     (org-back-to-heading)
+     (vulpea-buffer-tags-set "beta" "alpha" "gamma")
+     (should (equal (vulpea-buffer-tags-get t) '("alpha" "beta" "gamma"))))))
+
 ;;; vulpea-buffer-meta-add Tests
 
 (ert-deftest vulpea-buffer-meta-add-appends-after-existing ()

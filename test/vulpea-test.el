@@ -565,6 +565,41 @@ Guards against arbitrary code execution from untrusted note titles."
   (let* ((content (vulpea--format-note-content "id" "Title" nil nil '("tag1" "tag2"))))
     (should (string-match-p "#\\+filetags: :tag1:tag2:" content))))
 
+(ert-deftest vulpea--format-note-content-sorts-tags ()
+  "Filetags of a new note follow `org-tags-sort-function'.
+https://github.com/d12frosted/vulpea/issues/607"
+  (let ((org-tags-sort-function nil))
+    (should (string-match-p
+             "#\\+filetags: :beta:alpha:"
+             (vulpea--format-note-content
+              "id" "Title" nil nil '("beta" "alpha")))))
+  (let ((org-tags-sort-function #'org-string<))
+    (should (string-match-p
+             "#\\+filetags: :alpha:beta:"
+             (vulpea--format-note-content
+              "id" "Title" nil nil '("beta" "alpha"))))))
+
+(ert-deftest vulpea--format-heading-content-sorts-tags ()
+  "Tags of a new heading note follow `org-tags-sort-function'.
+https://github.com/d12frosted/vulpea/issues/607"
+  (let ((org-tags-sort-function nil))
+    (should (string-match-p
+             "^\\* Title :beta:alpha:$"
+             (vulpea--format-heading-content
+              1 "id" "Title" '("beta" "alpha")))))
+  (let ((org-tags-sort-function #'org-string<))
+    (should (string-match-p
+             "^\\* Title :alpha:beta:$"
+             (vulpea--format-heading-content
+              1 "id" "Title" '("beta" "alpha"))))))
+
+(ert-deftest vulpea--format-note-content-sort-keeps-caller-list ()
+  "Sorting tags for a new note does not mutate the caller's list."
+  (let ((org-tags-sort-function #'org-string<)
+        (tags (list "beta" "alpha")))
+    (vulpea--format-note-content "id" "Title" nil nil tags)
+    (should (equal tags '("beta" "alpha")))))
+
 (ert-deftest vulpea--format-note-content-with-properties ()
   "Test note content with custom properties."
   (let* ((props '(("CREATED" . "2025-01-01") ("AUTHOR" . "Test")))

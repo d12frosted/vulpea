@@ -306,6 +306,8 @@ them so none is dropped by accident.")
      . "org-id registration runs in the main process")
     (org-link-parameters
      . "link types travel separately in the settings message")
+    (org-tags-sort-function
+     . "only orders tags when writing them, not read by extraction")
     (vulpea-db-extra-extensions
      . "the worker only takes .org files")
     (vulpea-db-location

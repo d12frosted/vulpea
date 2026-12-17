@@ -117,13 +117,27 @@ the heading's own tags without inheritance."
     (mapcar #'substring-no-properties
             (org-get-tags nil local))))
 
+(defun vulpea-buffer--sort-tags (tags)
+  "Return TAGS in the order `org-set-tags' would write them.
+
+When `org-tags-sort-function' is non-nil, return a sorted copy.
+Otherwise return TAGS unchanged, as Org does not sort by default."
+  (if org-tags-sort-function
+      (sort (copy-sequence tags)
+            ;; `org-tags-sort' (Org 9.8) also handles a list of functions.
+            (if (fboundp 'org-tags-sort)
+                #'org-tags-sort
+              org-tags-sort-function))
+    tags))
+
 (defun vulpea-buffer-tags-set (&rest tags)
   "Set TAGS for the note at point.
 
 At file level (outline-level 0), sets filetags.
 At heading level, sets heading tags.
-Duplicate tags are automatically removed."
-  (let ((tags (seq-uniq tags)))
+Duplicate tags are automatically removed.  Tags are sorted by
+`org-tags-sort-function' when it is set, like `org-set-tags' does."
+  (let ((tags (vulpea-buffer--sort-tags (seq-uniq tags))))
     (if (= (org-outline-level) 0)
         (progn
           ;; Remove all #+filetags: lines first to consolidate
