@@ -379,8 +379,10 @@ M-x vulpea-buffer-tags-remove
 
 #+begin_src emacs-lisp
 ;; In a note buffer
-(vulpea-buffer-tags-set '("project" "active"))
+(vulpea-buffer-tags-set "project" "active")
 #+end_src
+
+Tags are written in the order given. Set =org-tags-sort-function= to have them sorted instead; vulpea sorts with it whenever it writes tags, the same way Org does for =org-set-tags-command=.
 
 ** Working with Tags by Note
 

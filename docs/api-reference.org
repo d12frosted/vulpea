@@ -950,6 +950,8 @@ Get or modify tags for a specific note (works with both file-level and heading-l
 
 For file-level notes (=level = 0=), these modify =#+filetags=. For heading-level notes (=level > 0=), they modify org heading tags.
 
+When =org-tags-sort-function= is set, the tags are sorted with it before they are written, for both levels and in =vulpea-create= too. When it is nil (the default), they keep the order given, as with =org-set-tags=.
+
 ** Batch Tag Operations
 
 Operate on multiple notes efficiently using =vulpea-utils-process-notes=:
