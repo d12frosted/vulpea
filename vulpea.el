@@ -5,7 +5,7 @@
 ;; Author: Boris Buliga <boris@d12frosted.io>
 ;; Maintainer: Boris Buliga <boris@d12frosted.io>
 ;; Version: 2.7.0
-;; Package-Requires: ((emacs "29.1") (org "9.4.4") (emacsql "4.3.0") (s "1.12") (dash "2.19"))
+;; Package-Requires: ((emacs "29.1") (org "9.6") (emacsql "4.3.0") (s "1.12") (dash "2.19"))
 ;;
 ;; This program is free software; you can redistribute it and/or
 ;; modify it under the terms of the GNU General Public License as
@@ -1672,18 +1672,9 @@ the file changed since the last sync), point stays at the note."
                (format "\\[\\[id:%s\\(?:[]\\[]\\|::\\)" (regexp-quote id))
                nil t)
           (goto-char (match-beginning 0))
-          (vulpea--show-context))))))
+          (org-fold-show-context))))))
 
 
-
-(defun vulpea--show-context ()
-  "Reveal the org context around point."
-  (if (fboundp 'org-fold-show-context)
-      (org-fold-show-context)
-    ;; Fallback for Org < 9.6; the function is obsolete there but
-    ;; still the correct entry point, so silence the warning.
-    (with-suppressed-warnings ((obsolete org-show-context))
-      (org-show-context))))
 
 ;;;###autoload
 (defun vulpea-visit (note-or-id &optional other-window)
@@ -1716,7 +1707,7 @@ If OTHER-WINDOW, visit the NOTE in another window."
           (user-error "Could not find heading with ID: %s" id))
         ;; Move to the heading
         (org-back-to-heading t))
-      (vulpea--show-context))))
+      (org-fold-show-context))))
 
 
 

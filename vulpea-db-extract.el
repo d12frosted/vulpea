@@ -54,9 +54,6 @@
 (require 'vulpea-note)
 (require 'vulpea-buffer)
 
-;; Org 9.5+ (absent before org-persist existed)
-(defvar org-element-cache-persistent)
-
 (declare-function org-attach-dir "org-attach"
                   (&optional create-if-not-exists-p no-fs-check))
 (declare-function org-attach-dir-from-id "org-attach"

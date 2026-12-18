@@ -84,8 +84,6 @@
 (require 'vulpea-utils)
 
 (defvar vulpea-db-sync-directories)     ; defined in vulpea-db-sync
-(defvar org-element-cache-persistent)   ; Org 9.6
-(defvar org-resource-download-policy)   ; Org 9.6
 (defvar org-agenda-file-menu-enabled)   ; defined in org
 
 (defgroup vulpea-mentions nil

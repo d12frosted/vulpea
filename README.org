@@ -118,7 +118,7 @@ git clone https://github.com/d12frosted/vulpea
 *** Dependencies
 
 - Emacs 29.1+
-- =org-mode= 9.4.4+
+- =org-mode= 9.6+ (bundled with Emacs 29.1)
 - =emacsql= 4.3.0+ (with =emacsql-sqlite-builtin=)
 - =s= 1.12+
 - =dash= 2.19+

@@ -227,7 +227,7 @@ without a guard org registers every parsed file with org-persist:
 its index grows by one entry per file, which makes each cache reset
 slower (a full sync turns quadratic) and makes org write a cache
 entry for every note on exit."
-  (skip-unless (require 'org-persist nil t))
+  (require 'org-persist)
   (let* ((paths (cl-loop for i from 1 to 3
                          collect (vulpea-test--create-temp-org-file
                                   (format ":PROPERTIES:\n:ID: persist-test-%d\n:END:\n#+TITLE: Persist %d\n* Heading\n" i i))))

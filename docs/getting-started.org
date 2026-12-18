@@ -76,7 +76,7 @@ Add to your Emacs configuration:
 
 *Required:*
 - Emacs 29.1 or later
-- =org-mode= 9.4.4 or later
+- =org-mode= 9.6 or later (bundled with Emacs 29.1)
 - =emacsql= 4.3.0+ with =emacsql-sqlite-builtin=
 - =s= 1.12+
 - =dash= 2.19+
