@@ -119,6 +119,8 @@
 
 *Fixes*
 
+- The package now declares Org 9.6 as its minimum, the version Emacs 29.1 bundles, instead of 9.4.4, which no supported Emacs ships. Nobody has to install Org from ELPA to satisfy it, and the code no longer carries fallbacks for Org older than 9.6.
+
 - [[https://github.com/d12frosted/vulpea/issues/607][vulpea#607]] Tags vulpea writes follow =org-tags-sort-function=, like the ones Org writes. Heading tags already did, because they go through =org-set-tags=, but =#+filetags= was written in the order given, so =vulpea-buffer-tags-add= on a file-level note appended at the end, and =vulpea-create= wrote =:tags= as passed, for files and headings alike. Now all of them sort when =org-tags-sort-function= is set and keep the given order when it is nil, the same default as =org-set-tags=. A list of sort functions (Org 9.8) works too. Existing tags are left as they are until the next time vulpea writes them. Thanks to =@darcamo= for the report.
 
 - [[https://github.com/d12frosted/vulpea/issues/598][vulpea#598]] Directory scans use =fd= on Debian and Ubuntu. Those distributions install it as =fdfind=, because =fd= there is the name of another program (the =fdclone= file manager), and vulpea only looked for =fd=: scans quietly fell back to the slower =find=, and =M-x vulpea-doctor= reported =fd= as missing even after =apt install fd-find=. Vulpea now looks for =fdfind= first and then =fd=, in the scan, in the doctor and in the Doom module's =doom doctor= check. =fdfind= goes first because it only ever means =fd=, while plain =fd= on such a system may be the file manager. Thanks to =@TRSx80= for the report.
