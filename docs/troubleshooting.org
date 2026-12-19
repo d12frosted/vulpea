@@ -617,9 +617,9 @@ how many it checked). The second check catches causes no list
 predicts, such as a package the worker does not load; if it reports
 files and no hook is named, or the difference stays after dealing
 with the hooks it names, please open an issue with the doctor
-output. A known gap: the worker does not load =org-inlinetask=,
-so if you use inline tasks with ids on them, the worker indexes them
-as headings ([[https://github.com/d12frosted/vulpea/issues/530][vulpea#530]]). For each reported hook function:
+output. The worker mirrors whether your session has loaded
+=org-inlinetask= and, if so, its =org-inlinetask-min-level=.
+For each reported hook function:
 
 - set the value globally, or in the files themselves (=#+TODO:=,
   =#+CATEGORY:=), which the worker reads;

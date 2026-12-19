@@ -24,6 +24,8 @@
 (require 'vulpea-db-worker)
 (require 'vulpea-test-helpers)
 
+(defvar org-inlinetask-min-level)
+
 ;; The adversarial corpus lives in the extract tests
 (require 'vulpea-db-extract-test
          (expand-file-name "vulpea-db-extract-test.el"
@@ -293,6 +295,7 @@ the allowlist would also drop it from the candidates."
     org-tags-exclude-from-inheritance
     org-use-property-inheritance
     org-category
+    org-inlinetask-min-level
     enable-local-variables
     enable-dir-local-variables
     safe-local-variable-values
@@ -782,6 +785,35 @@ where a mismatch in the mirrored setting would show."
       (dolist (table '(:notes :tags :links :meta :properties))
         (should (equal (plist-get sync-dump table)
                        (plist-get async-dump table)))))))
+
+(ert-deftest vulpea-db-worker-async-database-equals-sync-inline-tasks ()
+  "The worker recognizes inline tasks at the session's custom level."
+  (require 'org-inlinetask)
+  (vulpea-db-worker-test--with-file
+      (concat ":PROPERTIES:\n:ID: inline-file\n:END:\n#+TITLE: Inline tasks\n"
+              "* Parent\n"
+              "*** TODO Inline task\n:PROPERTIES:\n:ID: inline-task\n:END:\n"
+              "Task body.\n*** END\n"
+              "** Ordinary note\n:PROPERTIES:\n:ID: ordinary-note\n:END:\n")
+    (let ((vulpea-db-index-heading-level t)
+          (vulpea-db-async-extraction t)
+          (org-inlinetask-min-level 3))
+      (vulpea-test--with-temp-db
+        (vulpea-db)
+        (vulpea-db-update-file path)
+        (should-not (vulpea-db-get-by-id "inline-task"))
+        (should (vulpea-db-get-by-id "ordinary-note"))
+        (let ((sync-dump (vulpea-db-worker-test--db-dump)))
+          (vulpea-db-worker-request path t)
+          (vulpea-db-worker-test--wait)
+          (should (equal (vulpea-db-worker-test--db-dump) sync-dump)))
+        ;; With the same worker still running, raising the cutoff
+        ;; makes the level-three task a heading note.
+        (setq org-inlinetask-min-level 4)
+        (vulpea-db-worker-refresh-if-changed)
+        (vulpea-db-worker-request path t)
+        (vulpea-db-worker-test--wait)
+        (should (vulpea-db-get-by-id "inline-task"))))))
 
 (ert-deftest vulpea-db-worker-unchanged-content-refreshes-stamp ()
   "Touching a file without changing content only refreshes the stamp.

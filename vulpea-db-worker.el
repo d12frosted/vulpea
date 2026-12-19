@@ -270,6 +270,7 @@ pairs (see `vulpea-db-worker--integer-mtimes')."
     org-tags-exclude-from-inheritance
     org-use-property-inheritance
     org-category
+    org-inlinetask-min-level
     enable-local-variables
     enable-dir-local-variables
     safe-local-variable-values
@@ -365,8 +366,13 @@ worker keeps its default for those variables.  Callers that need a
 faithful result for such settings must use
 `vulpea-db-worker-can-handle-p', which rejects the known-critical
 cases."
-  (let (vars)
-    (dolist (sym vulpea-db-worker--settings-vars)
+  (let* ((inlinetask (featurep 'org-inlinetask))
+         (settings-vars (if inlinetask
+                            vulpea-db-worker--settings-vars
+                          (remq 'org-inlinetask-min-level
+                                vulpea-db-worker--settings-vars)))
+         vars)
+    (dolist (sym settings-vars)
       ;; Capture the default value: extraction reads settings from
       ;; fresh parse buffers, where an automatically-buffer-local
       ;; variable (org-category) resolves to its default - the value
@@ -387,13 +393,14 @@ cases."
                                   (when (and prop
                                              (vulpea-db-worker--printable-p prop))
                                     (cons sym prop))))
-                              vulpea-db-worker--settings-vars))))
+                              settings-vars))))
       (when safe
         (push (cons 'vulpea-db-worker--safe-local-properties safe) vars)))
     `(settings ,(nreverse vars) ,(org-link-types)
                ,(vulpea-db-worker--extractor-specs)
                (:db-version ,vulpea-db-version
                 :parser-epoch ,vulpea-db-parser-epoch
+                :org-inlinetask ,inlinetask
                 ;; Full-write requests are followed by (flush); see
                 ;; `vulpea-db-worker--grouped-writes'
                 :grouped-writes t
@@ -1887,6 +1894,13 @@ its :lib and checking its :fn; resolved ones are installed in this
 worker's extractor registry (without schema - the main process owns
 DDL), unresolved ones are reported back and disable full-write for
 this worker."
+  ;; Org only recognizes inline tasks when this feature is loaded.
+  ;; Match the session before setting the module's minimum level.
+  (when (plist-member db-constants :org-inlinetask)
+    (if (plist-get db-constants :org-inlinetask)
+        (require 'org-inlinetask)
+      (when (featurep 'org-inlinetask)
+        (unload-feature 'org-inlinetask))))
   ;; set-default, not set: an automatically-buffer-local variable
   ;; (org-category) would otherwise be set locally in whatever buffer
   ;; is current here, invisible to the parse buffers extraction uses.
