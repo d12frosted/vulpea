@@ -2900,6 +2900,44 @@ root proves nothing about them."
           (should (null node)))
       (delete-file path))))
 
+;;; Attachment root set to nil
+
+(ert-deftest vulpea-db-extract-attach-dir-nil-root ()
+  "A nil `org-attach-id-dir' means no attach dir, not a failed file.
+Doom Emacs keeps it nil until org-attach is loaded.  See issue #498."
+  (let ((org-attach-id-dir nil)
+        (vulpea-db-index-heading-level t)
+        (path (vulpea-test--create-temp-org-file
+               ":PROPERTIES:\n:ID: nil-root-file\n:END:\n#+TITLE: File\n\n* Heading\n:PROPERTIES:\n:ID: nil-root-heading\n:END:\n")))
+    (unwind-protect
+        (let* ((ctx (vulpea-db--parse-file path))
+               (nodes (cons (vulpea-parse-ctx-file-node ctx)
+                            (vulpea-parse-ctx-heading-nodes ctx))))
+          (should (equal (mapcar (lambda (node) (plist-get node :id)) nodes)
+                         '("nil-root-file" "nil-root-heading")))
+          (dolist (node nodes)
+            (should-not (plist-get node :attach-dir))))
+      (delete-file path))))
+
+(ert-deftest vulpea-db-extract-attach-dir-nil-root-keeps-dir-property ()
+  "With a nil `org-attach-id-dir' an explicit DIR still counts.
+The other notes of the same file have only their ID, which gives no
+directory."
+  (let ((org-attach-id-dir nil)
+        (vulpea-db-index-heading-level t)
+        (path (vulpea-test--create-temp-org-file
+               "#+TITLE: File\n\n* With dir\n:PROPERTIES:\n:ID: nil-root-dir\n:DIR: /abs/files\n:END:\n\n* Without\n:PROPERTIES:\n:ID: nil-root-plain\n:END:\n")))
+    (unwind-protect
+        (let ((nodes (vulpea-parse-ctx-heading-nodes
+                      (vulpea-db--parse-file path))))
+          (should (equal (mapcar (lambda (node)
+                                   (cons (plist-get node :id)
+                                         (plist-get node :attach-dir)))
+                                 nodes)
+                         '(("nil-root-dir" . "/abs/files")
+                           ("nil-root-plain")))))
+      (delete-file path))))
+
 (ert-deftest vulpea-db-extract-archive-heading-direct-tag ()
   "Test heading with direct archive tag is excluded."
   (let ((org-archive-tag "Archive")

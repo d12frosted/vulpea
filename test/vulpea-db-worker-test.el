@@ -232,6 +232,34 @@ redefines a function in it must all be seen by the next check."
           (should (equal '(attach-path-functions)
                          (vulpea-db-worker-rejection-reasons "x.org"))))))))
 
+(ert-deftest vulpea-db-worker-sends-attach-dir-over-nil-placeholder ()
+  "A nil placeholder for `org-attach-id-dir' does not reach the worker.
+Doom Emacs binds the variable to nil before org-attach is loaded and
+fills it in once it is; the worker needs the filled in value.  See
+issue #498."
+  (let* ((emacs (expand-file-name invocation-name invocation-directory))
+         (output
+          (with-temp-buffer
+            (apply #'call-process emacs nil t nil
+                   (append
+                    (list "--batch" "-Q")
+                    (mapcan (lambda (dir) (list "-L" dir))
+                            (seq-filter #'stringp load-path))
+                    (list "--eval"
+                          (prin1-to-string
+                           '(progn
+                              (defvar org-attach-id-dir nil)
+                              (with-eval-after-load 'org-attach
+                                (unless org-attach-id-dir
+                                  (setq-default org-attach-id-dir ".attach/")))
+                              (require 'vulpea-db-worker)
+                              (princ (format "ATTACH=%S"
+                                             (alist-get
+                                              'org-attach-id-dir
+                                              (nth 1 (vulpea-db-worker--settings-form))))))))))
+            (buffer-string))))
+    (should (string-match-p "ATTACH=\"\\.attach/\"" output))))
+
 ;;; Settings classification
 
 (defun vulpea-db-worker-test--worker-sources ()
