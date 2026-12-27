@@ -738,18 +738,21 @@ cannot escape (see `vulpea-db--attach-dir') the directory lands under
 
 (defun vulpea-db--attach-root-absent-p (buffer)
   "Return non-nil when no ID-derived attach dir can exist for BUFFER.
-True when `org-attach-id-to-path-function-list' holds only functions
-from `vulpea-db--attach-rooted-functions' and neither
+True when `org-attach-id-dir' is nil, so there is no root to derive a
+directory from, or when `org-attach-id-to-path-function-list' holds
+only functions from `vulpea-db--attach-rooted-functions' and neither
 `org-attach-id-dir' nor org's data/ fallback exists, both resolved
 as in BUFFER.  Nothing under a missing root exists, so
 `org-attach-dir-from-id' with EXISTING can only return its first
 candidate (see `vulpea-db--attach-dir')."
   (with-current-buffer buffer
     (require 'org-attach)
-    (and (seq-every-p (lambda (fn) (memq fn vulpea-db--attach-rooted-functions))
-                      org-attach-id-to-path-function-list)
-         (not (file-directory-p (expand-file-name org-attach-id-dir)))
-         (not (file-directory-p (expand-file-name "data/"))))))
+    (or (null org-attach-id-dir)
+        (and (seq-every-p (lambda (fn)
+                            (memq fn vulpea-db--attach-rooted-functions))
+                          org-attach-id-to-path-function-list)
+             (not (file-directory-p (expand-file-name org-attach-id-dir)))
+             (not (file-directory-p (expand-file-name "data/")))))))
 
 (defun vulpea-db--attach-dir (buffer pos id props-p &optional no-root)
   "Compute attachment directory for the note with ID at POS in BUFFER.
@@ -766,14 +769,27 @@ When non-nil, the ID-derived result skips the filesystem check of
 each candidate directory: org returns the first candidate when none
 exists.  IDs that could name a path outside the root (a leading
 slash, tilde or dot, a slash, colon or backslash anywhere) keep the
-check."
+check.
+
+When `org-attach-id-dir' is nil, only a DIR/ATTACH_DIR property gives
+a directory and the ID gives none.  Org signals an error there, but a
+note without attachments is better than a file left out of the
+database (issue #498)."
   (with-current-buffer buffer
     (require 'org-attach)
     (cond
      (props-p
       (save-excursion
         (goto-char pos)
-        (org-attach-dir nil 'no-fs-check)))
+        (if org-attach-id-dir
+            (org-attach-dir nil 'no-fs-check)
+          ;; With no functions to turn an ID into a path org derives
+          ;; nothing from it; it expands the root anyway, so that has
+          ;; to be a string
+          (let ((org-attach-id-dir "data/")
+                (org-attach-id-to-path-function-list nil))
+            (org-attach-dir nil 'no-fs-check)))))
+     ((null org-attach-id-dir) nil)
      ((and no-root
            (string-match-p "\\`[^/~.:\\][^/:\\]*\\'" id))
       (org-attach-dir-from-id id))
