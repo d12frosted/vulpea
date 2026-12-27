@@ -59,6 +59,31 @@ never synced on save, even though manual sync commands (which always
 read the current value) do see them. =M-x vulpea-doctor= flags this
 mismatch; toggling the mode off and on applies the new value.
 
+*** Directories that come and go
+
+A directory on an external disk or a network mount may be missing at
+times. It is skipped with a warning and the other directories are
+synced as usual. When it is back, Vulpea watches it again and indexes
+what changed:
+
+#+begin_src emacs-lisp
+(setq vulpea-db-sync-root-check-interval 10)  ; seconds, the default
+#+end_src
+
+Set it to =nil= if looking at a dead network mount blocks Emacs; a
+directory that returns is then picked up when you toggle
+=vulpea-db-autosync-mode=. Remote (TRAMP) directories are not checked.
+
+If a directory is missing when the mode starts, its notes are removed
+from the database, with a message, and indexed again once it is back.
+If it disappears while Emacs runs, its notes stay. The exception is a
+mount point that stays behind as an empty directory: with polling, that
+looks the same as deleting every file.
+
+A volume that goes away and comes back between two checks is not
+noticed, and changes made on it outside Emacs may then be missed.
+Toggle =vulpea-db-autosync-mode= after that, or check more often.
+
 ** Extra File Extensions
 
 By default, Vulpea only tracks =.org= files. To index files with other

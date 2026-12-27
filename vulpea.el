@@ -291,7 +291,7 @@ watch them either, and they are reported separately."
                        argv-dirs)))
              (configured
               (seq-uniq
-               (seq-filter #'file-directory-p
+               (seq-filter #'vulpea-db-sync--reachable-p
                            (mapcar #'vulpea-doctor--dir-key
                                    vulpea-db-sync-directories))))
              (missing (seq-difference configured watched))
@@ -312,7 +312,7 @@ watch them either, and they are reported separately."
            (configured
             (seq-uniq
              (seq-filter (lambda (dir)
-                           (and (file-directory-p dir)
+                           (and (vulpea-db-sync--reachable-p dir)
                                 (not (file-symlink-p dir))))
                          (mapcar #'vulpea-doctor--dir-key
                                  vulpea-db-sync-directories))))
@@ -675,8 +675,20 @@ sample), `checked' (with :sampled and :diffs, see
                       " your notes live.")
               issues)
       (dolist (dir vulpea-db-sync-directories)
-        (unless (file-directory-p dir)
-          (push (format "Sync directory %s does not exist." dir) issues))))
+        (unless (vulpea-db-sync--reachable-p dir)
+          (push (format
+                 (concat "Sync directory %s %s. Its notes are not indexed,"
+                         " the other directories are not affected. %s")
+                 dir
+                 (if (file-directory-p dir)
+                     "cannot be read"
+                   "does not exist")
+                 (if vulpea-db-sync--root-timer
+                     (concat "If it is on a disk or a network mount, it is"
+                             " picked up when it is back.")
+                   (concat "Once it is available, toggle"
+                           " `vulpea-db-autosync-mode' to pick it up.")))
+                issues))))
     ;; External tools. A missing executable on a GUI Emacs is often a
     ;; PATH problem rather than a missing install (Doom env file,
     ;; minimal GUI PATH), hence the exec-path hint.

@@ -205,6 +205,17 @@ active\" issue would only repeat it without the reason."
                (string-match-p "/nonexistent/vulpea-doctor-test/" i))
              issues))))
 
+(ert-deftest vulpea-doctor-missing-directory-says-how-it-returns ()
+  "The issue says whether a missing directory is picked up by itself."
+  (let ((vulpea-db-sync-directories '("/nonexistent/vulpea-doctor-test/"))
+        (issue-p (lambda (text)
+                   (seq-some (lambda (i) (string-search text i))
+                             (vulpea-doctor--issues)))))
+    (let ((vulpea-db-sync--root-timer nil))
+      (should (funcall issue-p "Once it is available, toggle")))
+    (let ((vulpea-db-sync--root-timer t))
+      (should (funcall issue-p "picked up when it is back")))))
+
 (ert-deftest vulpea-doctor-issue-empty-database ()
   "An existing but empty database suggests a full scan."
   (vulpea-test--with-temp-db

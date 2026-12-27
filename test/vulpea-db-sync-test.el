@@ -5210,5 +5210,361 @@ the event arrives while the first parse is still in flight."
         (vulpea-db-sync--stop)
         (delete-directory dir t)))))
 
+;;; Unreachable sync roots (vulpea#481)
+;;
+;; A sync directory can be missing: a typo, an unplugged disk, a
+;; network mount that is down.  It must not affect the others, and it
+;; has to be picked up when it comes back.
+
+(defvar vulpea-db-sync-test--warnings nil
+  "Messages of the warnings shown, last one first.")
+
+(defun vulpea-db-sync-test--write-root-note (dir name)
+  "Write a note called NAME, which is also its id, to DIR."
+  (let ((path (expand-file-name (concat name ".org") dir)))
+    (with-temp-file path
+      (insert ":PROPERTIES:\n:ID: " name "\n:END:\n#+TITLE: " name "\n"))
+    path))
+
+(defun vulpea-db-sync-test--wait-until (pred)
+  "Process events and the sync queue until PRED returns non-nil.
+Events are read, since a pending file notification keeps process
+sentinels from running in batch mode."
+  (let ((deadline (+ (float-time) 10)))
+    (while (and (not (funcall pred)) (< (float-time) deadline))
+      (read-event nil nil 0.05)
+      (vulpea-db-sync--process-queue))
+    (should (funcall pred))))
+
+(defmacro vulpea-db-sync-test--with-roots (&rest body)
+  "Run BODY with an existing root GOOD and a missing root GONE.
+GONE is configured first.  Warnings end up in
+`vulpea-db-sync-test--warnings'."
+  (declare (indent 0))
+  `(vulpea-test--with-temp-db
+     (vulpea-db)
+     (let* ((base (file-truename (make-temp-file "vulpea-roots-" t)))
+            (good (file-name-as-directory (expand-file-name "good" base)))
+            (gone (file-name-as-directory (expand-file-name "gone" base)))
+            (vulpea-db-sync-directories (list gone good))
+            (vulpea-db-sync-external-method nil)
+            (vulpea-db-sync-scan-on-enable 'background)
+            (vulpea-db-sync-root-check-interval 1000)
+            (vulpea-db-async-extraction nil)
+            (vulpea-db-sync--idle-timer nil)
+            (vulpea-db-sync--watchers nil)
+            (vulpea-db-sync--root-timer nil)
+            (vulpea-db-sync--root-devices nil)
+            (vulpea-db-sync--reported-roots nil)
+            (vulpea-db-sync--complained-roots nil)
+            (vulpea-db-sync--incomplete-roots nil)
+            (vulpea-db-sync--queue nil)
+            (vulpea-db-sync--queue-tail nil)
+            (vulpea-db-sync--queue-set (make-hash-table :test 'equal))
+            (vulpea-db-sync--file-attributes (make-hash-table :test 'equal))
+            (vulpea-db--schema-rebuilt nil)
+            (vulpea-db--settings-changed nil)
+            (vulpea-db--parser-changed nil)
+            (vulpea-db--plugin-schema-changed nil)
+            (vulpea-db-autosync-mode t)
+            (vulpea-db-sync-test--warnings nil))
+       (make-directory good)
+       (cl-letf (((symbol-function 'display-warning)
+                  (lambda (_type message &rest _)
+                    (push message vulpea-db-sync-test--warnings))))
+         (unwind-protect
+             (progn ,@body)
+           (vulpea-db-sync--stop)
+           (delete-directory base t))))))
+
+(defun vulpea-db-sync-test--start-with-missing-root (good)
+  "Start autosync over GOOD and a missing root and check GOOD is synced."
+  (let ((deleted (vulpea-db-sync-test--write-root-note good "deleted")))
+    (vulpea-db-update-file deleted)
+    (delete-file deleted)
+    (vulpea-db-sync-test--write-root-note good "added")
+    (vulpea-db-sync--start)
+    (vulpea-db-sync-test--wait-until
+     (lambda () (and (vulpea-db-get-by-id "added")
+                     (not (vulpea-db-get-by-id "deleted")))))
+    (should (= 1 (length vulpea-db-sync-test--warnings)))
+    (should (string-search "gone" (car vulpea-db-sync-test--warnings)))))
+
+(ert-deftest vulpea-db-sync-missing-root-background-start ()
+  "A missing root does not stop the startup scan of the others."
+  (vulpea-db-sync-test--with-roots
+    (vulpea-db-sync-test--start-with-missing-root good)))
+
+(ert-deftest vulpea-db-sync-missing-root-blocking-start ()
+  "A missing root does not break a blocking start."
+  (vulpea-db-sync-test--with-roots
+    (setq vulpea-db-sync-scan-on-enable 'blocking)
+    (vulpea-db-sync-test--start-with-missing-root good)))
+
+(ert-deftest vulpea-db-sync-missing-root-migration ()
+  "A missing root does not break the re-index after an upgrade."
+  (vulpea-db-sync-test--with-roots
+    (setq vulpea-db--parser-changed t)
+    (vulpea-db-sync-test--start-with-missing-root good)))
+
+(ert-deftest vulpea-db-sync-missing-root-polling-start ()
+  "Polling reports a missing root once and keeps polling the others."
+  (vulpea-db-sync-test--with-roots
+    (setq vulpea-db-sync-external-method 'poll)
+    (vulpea-db-sync-test--start-with-missing-root good)
+    (dotimes (_ 2)
+      (vulpea-db-sync--check-external-changes)
+      (vulpea-db-sync-test--wait-until
+       (lambda () (not vulpea-db-sync--poll-scan-in-progress)))
+      (setq vulpea-db-sync--poll-not-before 0))
+    (vulpea-db-sync-test--write-root-note good "later")
+    (vulpea-db-sync--check-external-changes)
+    (vulpea-db-sync-test--wait-until
+     (lambda () (vulpea-db-get-by-id "later")))
+    (should (= 1 (length vulpea-db-sync-test--warnings)))))
+
+(ert-deftest vulpea-db-sync-missing-root-full-scan ()
+  "A full scan skips a missing root and says so every time."
+  (vulpea-db-sync-test--with-roots
+    (setq vulpea-db-autosync-mode nil)
+    (vulpea-db-sync-test--write-root-note good "a")
+    (vulpea-db-sync-full-scan)
+    (should (vulpea-db-get-by-id "a"))
+    (vulpea-db-sync-full-scan 'force)
+    (should (= 2 (length vulpea-db-sync-test--warnings)))))
+
+(ert-deftest vulpea-db-sync-scan-files-async-only-missing-roots ()
+  "The callback runs even when there is no directory to list."
+  (should-not (vulpea-db-sync-test--scan-async '("/nonexistent/vulpea/"))))
+
+(ert-deftest vulpea-db-sync-scan-files-async-failed-listing ()
+  "A listing that exits with an error does not stop the next one.
+What it printed is used, and the directory counts as incomplete."
+  (let* ((dirs (list (make-temp-file "vulpea-fail-" t)
+                     (make-temp-file "vulpea-fail-" t)))
+         (vulpea-db-sync--incomplete-roots nil)
+         (vulpea-db-sync--complained-roots nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vulpea-db-sync--scan-command)
+                   (lambda (dir)
+                     (list "sh" "-c" "echo oops; echo \"$0/a.org\"; exit $1"
+                           dir (if (equal dir (car dirs)) "1" "0")))))
+          (should (equal (vulpea-db-sync-test--scan-async dirs)
+                         (mapcar (lambda (dir) (concat dir "/a.org")) dirs)))
+          (should (equal vulpea-db-sync--incomplete-roots
+                         (list (car dirs)))))
+      (dolist (dir dirs) (delete-directory dir t)))))
+
+(ert-deftest vulpea-db-sync-scan-files-async-from-lost-directory ()
+  "The listing starts from a buffer whose directory is gone."
+  (let ((dir (make-temp-file "vulpea-lost-" t)))
+    (unwind-protect
+        (let ((path (vulpea-db-sync-test--write-root-note dir "a"))
+              (default-directory "/nonexistent/vulpea/"))
+          (should (equal (vulpea-db-sync-test--scan-async (list dir))
+                         (list path))))
+      (delete-directory dir t))))
+
+(ert-deftest vulpea-db-sync-cancel-scan-drops-callback ()
+  "A cancelled listing neither continues nor calls back."
+  (let ((dir (make-temp-file "vulpea-cancel-" t))
+        (called nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'vulpea-db-sync--scan-command)
+                   (lambda (_) (list "sleep" "10"))))
+          (vulpea-db-sync--scan-files-async
+           (list dir dir) (lambda (_) (setq called t)))
+          (vulpea-db-sync--cancel-scan)
+          (accept-process-output nil 0.1)
+          (should-not (get-process "vulpea-scan"))
+          (should-not called))
+      (delete-directory dir t))))
+
+(ert-deftest vulpea-db-sync-polling-keeps-files-of-lost-root ()
+  "A poll does not take an unreachable root for deleted files."
+  (vulpea-db-sync-test--with-roots
+    (make-directory gone)
+    (let ((away (vulpea-db-sync-test--write-root-note gone "away"))
+          (deleted (vulpea-db-sync-test--write-root-note good "deleted")))
+      (vulpea-db-update-file away)
+      (vulpea-db-update-file deleted)
+      (vulpea-db-sync--update-file-attributes-cache)
+      (rename-file (directory-file-name gone) (expand-file-name "x" base))
+      (delete-file deleted)
+      (vulpea-db-sync--check-external-changes-with-files nil)
+      (should (vulpea-db-get-by-id "away"))
+      (should-not (vulpea-db-get-by-id "deleted")))))
+
+(ert-deftest vulpea-db-sync-polling-rechecks-incomplete-listing ()
+  "A file missing from an incomplete listing is looked up on disk."
+  (vulpea-db-sync-test--with-roots
+    (let ((present (vulpea-db-sync-test--write-root-note good "present"))
+          (deleted (vulpea-db-sync-test--write-root-note good "deleted")))
+      (vulpea-db-update-file present)
+      (vulpea-db-update-file deleted)
+      (vulpea-db-sync--update-file-attributes-cache)
+      (delete-file deleted)
+      (setq vulpea-db-sync--incomplete-roots (list good))
+      (vulpea-db-sync--check-external-changes-with-files nil)
+      (should (vulpea-db-get-by-id "present"))
+      (should-not (vulpea-db-get-by-id "deleted")))))
+
+(ert-deftest vulpea-db-sync-cleanup-announces-lost-root ()
+  "Removing every row of a root is announced, even when not verbose."
+  (vulpea-db-sync-test--with-roots
+    (make-directory gone)
+    (vulpea-db-update-file (vulpea-db-sync-test--write-root-note gone "a"))
+    (vulpea-db-update-file (vulpea-db-sync-test--write-root-note gone "b"))
+    (vulpea-db-update-file (vulpea-db-sync-test--write-root-note good "c"))
+    (delete-directory gone t)
+    (let ((vulpea-db-sync-verbose nil)
+          (messages nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args)
+                   (push (apply #'format-message format args) messages))))
+        (should (= 2 (vulpea-db-sync--cleanup-deleted-files))))
+      (should (= 1 (length messages)))
+      (should (string-search "all 2 files under" (car messages)))
+      (should (string-search "unreachable" (car messages))))))
+
+(ert-deftest vulpea-db-sync-check-roots-picks-up-returned-root ()
+  "A root that appears later is watched and indexed."
+  (vulpea-db-sync-test--with-roots
+    (vulpea-db-sync--start)
+    (vulpea-db-sync-test--wait-until
+     (lambda () (not (get-process "vulpea-scan"))))
+    (make-directory gone)
+    (vulpea-db-sync-test--write-root-note gone "back")
+    (vulpea-db-sync--check-roots)
+    (vulpea-db-sync-test--wait-until
+     (lambda () (vulpea-db-get-by-id "back")))
+    (should (assoc gone vulpea-db-sync--watchers))
+    (should-not vulpea-db-sync--reported-roots)
+    ;; Going away again is a new event, reported once
+    (delete-directory gone t)
+    (vulpea-db-sync--check-roots)
+    (vulpea-db-sync--check-roots)
+    (should (= 2 (length vulpea-db-sync-test--warnings)))))
+
+(ert-deftest vulpea-db-sync-check-roots-notices-remount ()
+  "A volume mounted over an existing directory is picked up.
+Files deleted while it was away are dropped, but an empty directory
+drops nothing: its volume may be the one that is gone."
+  (vulpea-db-sync-test--with-roots
+    (make-directory gone)
+    (vulpea-db-sync--start)
+    (vulpea-db-sync-test--wait-until
+     (lambda () (not (get-process "vulpea-scan"))))
+    (let ((kept (vulpea-db-sync-test--write-root-note gone "kept"))
+          (deleted (vulpea-db-sync-test--write-root-note gone "deleted"))
+          (device 1)
+          (remount nil))
+      (setq remount
+            (lambda ()
+              (setq device (1+ device))
+              (vulpea-db-sync--check-roots)
+              (should (get-process "vulpea-scan"))
+              (vulpea-db-sync-test--wait-until
+               (lambda () (not (get-process "vulpea-scan"))))))
+      (vulpea-db-update-file kept)
+      (vulpea-db-update-file deleted)
+      (cl-letf (((symbol-function 'vulpea-db-sync--root-device)
+                 (lambda (dir) (if (equal dir gone) device 0)))
+                ;; The watcher would report the deletions below by itself
+                ((symbol-function 'vulpea-db-sync--watch-root) #'ignore))
+        (vulpea-db-sync--update-root-devices)
+        (delete-file kept)
+        (delete-file deleted)
+        (funcall remount)
+        (should (vulpea-db-get-by-id "kept"))
+        (should (vulpea-db-get-by-id "deleted"))
+        (vulpea-db-sync-test--write-root-note gone "kept")
+        (funcall remount)
+        (should (vulpea-db-get-by-id "kept"))
+        (should-not (vulpea-db-get-by-id "deleted"))))))
+
+(ert-deftest vulpea-db-sync-check-roots-starts-monitoring ()
+  "External monitoring starts once the only root appears."
+  (vulpea-db-sync-test--with-roots
+    (setq vulpea-db-sync-directories (list gone)
+          vulpea-db-sync-external-method 'poll)
+    (vulpea-db-sync--start)
+    (should-not vulpea-db-sync--poll-timer)
+    (make-directory gone)
+    (vulpea-db-sync--check-roots)
+    (should vulpea-db-sync--poll-timer)))
+
+(ert-deftest vulpea-db-sync-unreadable-directories-do-not-break-others ()
+  "Neither an unreadable root nor an unreadable subdirectory is an error."
+  (skip-unless (/= 0 (user-uid)))
+  (vulpea-db-sync-test--with-roots
+    (let ((sub (expand-file-name "lost+found" good)))
+      (make-directory gone)
+      (make-directory sub)
+      (vulpea-db-sync-test--write-root-note good "a")
+      (unwind-protect
+          (progn
+            (set-file-modes gone #o111)
+            (set-file-modes sub 0)
+            (setq vulpea-db-sync-scan-on-enable 'blocking)
+            (vulpea-db-sync--start)
+            (should (vulpea-db-get-by-id "a"))
+            (should (assoc good vulpea-db-sync--watchers))
+            (should (= 1 (length vulpea-db-sync-test--warnings)))
+            (vulpea-db-sync-full-scan 'force))
+        (set-file-modes gone #o755)
+        (set-file-modes sub #o755)))))
+
+(ert-deftest vulpea-db-sync-rescan-keeps-unreachable-nested-root ()
+  "A returning root does not drop notes of a nested root still away."
+  (vulpea-db-sync-test--with-roots
+    (let ((nested (file-name-as-directory (expand-file-name "nested" good))))
+      (make-directory nested)
+      (setq vulpea-db-sync-directories (list good nested))
+      (vulpea-db-update-file
+       (vulpea-db-sync-test--write-root-note nested "away"))
+      (let ((deleted (vulpea-db-sync-test--write-root-note good "deleted")))
+        (vulpea-db-update-file deleted)
+        (delete-file deleted))
+      (vulpea-db-sync-test--write-root-note good "new")
+      (delete-directory nested t)
+      (vulpea-db-sync--rescan-roots (list good))
+      (vulpea-db-sync-test--wait-until
+       (lambda () (vulpea-db-get-by-id "new")))
+      (should (vulpea-db-get-by-id "away"))
+      (should-not (vulpea-db-get-by-id "deleted")))))
+
+(ert-deftest vulpea-db-sync-rescan-skips-removed-directory ()
+  "Files of a directory removed during its rescan are not indexed."
+  (vulpea-db-sync-test--with-roots
+    (make-directory gone)
+    (vulpea-db-sync-test--write-root-note gone "removed")
+    (vulpea-db-sync-test--write-root-note good "kept")
+    (vulpea-db-sync--rescan-roots (list gone good))
+    (setq vulpea-db-sync-directories (list good))
+    (vulpea-db-sync-test--wait-until
+     (lambda () (vulpea-db-get-by-id "kept")))
+    (should-not (vulpea-db-get-by-id "removed"))))
+
+(ert-deftest vulpea-db-sync-dir-locals-keep-hash-of-lost-root ()
+  "The hash of a dir-locals file survives its root being away."
+  (vulpea-db-sync-test--with-roots
+    (make-directory gone)
+    (let ((path (expand-file-name ".dir-locals.el" gone)))
+      (with-temp-file path (insert "((nil . ((fill-column . 80))))"))
+      (vulpea-db-sync--check-dir-locals
+       (list (vulpea-db-sync-test--write-root-note gone "a")))
+      (should (vulpea-db--get-dir-locals-hash path))
+      (delete-directory gone t)
+      (should-not (vulpea-db-sync--check-dir-locals nil))
+      (should (vulpea-db--get-dir-locals-hash path)))))
+
+(ert-deftest vulpea-db-sync-check-roots-ignores-relative-entries ()
+  "A relative entry is not checked against the current buffer."
+  (let ((vulpea-db-sync-directories '("notes"))
+        (vulpea-db-sync--root-devices nil))
+    (should-not (vulpea-db-sync--update-root-devices))
+    (should-not vulpea-db-sync--root-devices)))
+
 (provide 'vulpea-db-sync-test)
 ;;; vulpea-db-sync-test.el ends here

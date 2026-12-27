@@ -326,6 +326,14 @@ and =M-x vulpea-db-sync-remove-directory= instead of =setq= - they
 update the running watcher directly and scope the work to the
 affected directory, so no toggle and no full rescan.
 
+*** Sync directory is missing
+
+#+begin_example
+Warning (vulpea): Skipping unreachable sync directories: /Volumes/notes/
+#+end_example
+
+The directory does not exist or cannot be read: a typo in =vulpea-db-sync-directories=, or a disk or network mount that is not there. The other directories are synced as usual. Fix the typo, or bring the volume back: Vulpea notices within =vulpea-db-sync-root-check-interval= seconds (10 by default) and indexes what changed. See [[file:configuration.org::*Directories that come and go][Directories that come and go]].
+
 *** Windows: fswatch path styles
 
 Vulpea passes =fswatch= the note directories as =expand-file-name=

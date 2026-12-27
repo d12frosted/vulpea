@@ -336,6 +336,7 @@ them so none is dropped by accident.")
     (vulpea-db-sync-progress-interval . "sync scheduling, main process")
     (vulpea-db-sync-reindex-on-dir-locals-change
      . "sync scheduling, main process")
+    (vulpea-db-sync-root-check-interval . "sync scheduling, main process")
     (vulpea-db-sync-scan-on-enable . "sync scheduling, main process")
     (vulpea-db-sync-verbose . "sync scheduling, main process"))
   "Options deliberately left out of `vulpea-db-worker--settings-vars'.
