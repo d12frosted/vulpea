@@ -105,7 +105,7 @@ vulpea-db-sync-update-directory(dir, force)
   │       │       └─ vulpea-db-sync--update-file-if-changed
   │       │           ├─ Check mtime/size/hash
   │       │           └─ vulpea-db-update-file (if changed)
-  │       └─ Report: "Synced N files (X updated, Y unchanged)"
+  │       └─ Report: "Checked N files (X updated, Y unchanged, Z failed)"
   │
   └─ autosync ON, and NOT force or async extraction ON?
       │
