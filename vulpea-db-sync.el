@@ -165,6 +165,24 @@ large collections."
   :type 'number
   :group 'vulpea-db-sync)
 
+(defcustom vulpea-db-sync-root-check-interval 10
+  "How often to check that sync directories are reachable, in seconds.
+
+A directory on an external disk or a network mount can disappear
+and come back while Emacs runs, and file watchers do not survive
+that.  With `vulpea-db-autosync-mode' on, every entry of
+`vulpea-db-sync-directories' is looked at this often, and one that
+became reachable again is watched and re-indexed.  The check costs a
+stat or two per directory; remote (TRAMP) directories are left out.
+
+Set to nil to disable the check, for example when looking at a dead
+network mount blocks Emacs.  A directory that comes back is then
+picked up when the mode is toggled.  Changes to this variable apply
+the next time the mode is enabled."
+  :type '(choice (const :tag "Do not check" nil)
+                 (number :tag "Seconds"))
+  :group 'vulpea-db-sync)
+
 (defcustom vulpea-db-sync-progress-interval 100
   "Number of files to process before reporting progress.
 When syncing a directory, report progress every N files.
@@ -367,6 +385,27 @@ Set after `vulpea-db-sync--fswatch-max-failed-starts' failed starts
 in a row, when the sentinel stops restarting it.  Cleared when
 fswatch is started anew and when external monitoring stops.")
 
+(defvar vulpea-db-sync--root-timer nil
+  "Timer for `vulpea-db-sync--check-roots', when autosync is on.")
+
+(defvar vulpea-db-sync--root-devices nil
+  "Alist of sync directories and the device each was last seen on.
+Keys are entries of `vulpea-db-sync-directories'.  The value is what
+`vulpea-db-sync--root-device' returned, nil for an unreachable
+directory.")
+
+(defvar vulpea-db-sync--reported-roots nil
+  "Sync directories already reported as unreachable.
+Keeps restarts and periodic checks from repeating the warning.  An
+entry goes away when its directory is reachable again.")
+
+(defvar vulpea-db-sync--incomplete-roots nil
+  "Directories the last listing could not read in full.
+Expanded names, set by `vulpea-db-sync--scan-files-async'.")
+
+(defvar vulpea-db-sync--complained-roots nil
+  "Directories whose failing listing was already reported.")
+
 (defvar vulpea-db-sync--poll-timer nil
   "Timer for polling-based external monitoring.")
 
@@ -543,6 +582,197 @@ symlink resolution - and case-insensitive on Windows, like
   (string-prefix-p dir path
                    (memq system-type '(windows-nt ms-dos cygwin))))
 
+;;; Sync Roots
+;;
+;; An entry of `vulpea-db-sync-directories' may be missing: a typo, an
+;; unplugged disk, a network mount that is down.  Such a root is
+;; reported once and skipped, and the others work as usual.  File
+;; watchers do not survive an unmount, so a timer looks at the roots
+;; and picks up the ones that came back.
+
+(defun vulpea-db-sync--reachable-p (dir)
+  "Return non-nil when DIR is a directory whose files can be listed."
+  (let ((dir (expand-file-name dir)))
+    (and (file-accessible-directory-p dir)
+         (file-readable-p dir))))
+
+(defun vulpea-db-sync--reachable-roots (&optional again)
+  "Return the reachable entries of `vulpea-db-sync-directories'.
+
+The others are reported in one warning, unless they already were.
+With AGAIN non-nil they are reported regardless."
+  (let (reachable missing)
+    (dolist (dir vulpea-db-sync-directories)
+      (if (vulpea-db-sync--reachable-p dir)
+          (progn
+            (setq vulpea-db-sync--reported-roots
+                  (delete dir vulpea-db-sync--reported-roots))
+            (push dir reachable))
+        (when (or again (not (member dir vulpea-db-sync--reported-roots)))
+          (push dir missing))
+        (cl-pushnew dir vulpea-db-sync--reported-roots :test #'equal)))
+    (when missing
+      (display-warning 'vulpea
+                       (format "Skipping unreachable sync directories: %s"
+                               (string-join (nreverse missing) ", "))
+                       :warning))
+    (nreverse reachable)))
+
+(defun vulpea-db-sync--root-device (dir)
+  "Return the device number of DIR, or nil when DIR is unreachable.
+
+An unmounted volume may leave an empty directory behind (common on
+Linux), so being there is not enough to tell that DIR is the same
+directory as before.  Mounting or unmounting changes the device."
+  (when (vulpea-db-sync--reachable-p dir)
+    (or (file-attribute-device-number
+         (file-attributes (file-truename dir)))
+        t)))
+
+(defun vulpea-db-sync--start-root-check ()
+  "Remember where sync directories are and start checking them."
+  (setq vulpea-db-sync--root-devices nil)
+  (when vulpea-db-sync--root-timer
+    (cancel-timer vulpea-db-sync--root-timer)
+    (setq vulpea-db-sync--root-timer nil))
+  (when vulpea-db-sync-root-check-interval
+    (vulpea-db-sync--update-root-devices)
+    (setq vulpea-db-sync--root-timer
+          (run-with-timer vulpea-db-sync-root-check-interval
+                          vulpea-db-sync-root-check-interval
+                          #'vulpea-db-sync--check-roots))))
+
+(defun vulpea-db-sync--update-root-devices ()
+  "Update `vulpea-db-sync--root-devices' and return what came back.
+
+The result lists the sync directories that are reachable now and
+were unreachable, or on another device, when last looked at.  A
+directory seen for the first time is only remembered.  Relative
+entries are left out: a timer runs in whatever buffer is current."
+  (let (devices returned)
+    (dolist (dir vulpea-db-sync-directories)
+      (when (and (file-name-absolute-p dir)
+                 (not (file-remote-p dir)))
+        (let ((known (assoc dir vulpea-db-sync--root-devices))
+              (device (vulpea-db-sync--root-device dir)))
+          (push (cons dir device) devices)
+          (when (and known device (not (equal device (cdr known))))
+            (push dir returned)))))
+    (setq vulpea-db-sync--root-devices (nreverse devices))
+    (nreverse returned)))
+
+(defun vulpea-db-sync--check-roots ()
+  "Report sync directories that disappeared, pick up those that returned.
+Waits for the next turn while a directory listing is running."
+  (unless (process-live-p (get-process "vulpea-scan"))
+    (let ((returned (vulpea-db-sync--update-root-devices)))
+      (when (seq-some (lambda (entry)
+                        (and (null (cdr entry))
+                             (not (member (car entry)
+                                          vulpea-db-sync--reported-roots))))
+                      vulpea-db-sync--root-devices)
+        (vulpea-db-sync--reachable-roots))
+      (when returned
+        (setq vulpea-db-sync--reported-roots
+              (seq-difference vulpea-db-sync--reported-roots returned))
+        (vulpea-db-sync--message
+         "Vulpea: %s appeared or its volume changed, looking for changes..."
+         (mapconcat #'abbreviate-file-name returned ", "))
+        (vulpea-db-sync--rewatch-roots returned)
+        (vulpea-db-sync--rescan-roots returned)))))
+
+(defun vulpea-db-sync--rewatch-roots (dirs)
+  "Watch DIRS again, sync directories that became reachable."
+  (cond
+   ((or vulpea-db-sync--fswatch-process
+        vulpea-db-sync--fswatch-restart-timer)
+    (vulpea-db-sync--restart-fswatch))
+   (t
+    ;; With every directory missing at start no backend is running
+    (unless (or vulpea-db-sync--watchers vulpea-db-sync--poll-timer)
+      (vulpea-db-sync--setup-external-monitoring))
+    (unless vulpea-db-sync--fswatch-process
+      (let ((returned (mapcar #'vulpea-db-sync--normalize-directory dirs)))
+        ;; Watches left from before belong to what was there then
+        (mapc #'vulpea-db-sync--unwatch-root returned)
+        ;; That dropped the watches of roots nested under DIRS as well
+        (dolist (dir vulpea-db-sync-directories)
+          (let ((root (vulpea-db-sync--normalize-directory dir)))
+            (when (seq-some (lambda (parent)
+                              (vulpea-db-sync--under-directory-p root parent))
+                            returned)
+              (vulpea-db-sync--watch-root dir)))))))))
+
+(defun vulpea-db-sync--rescan-roots (dirs)
+  "Index what changed under DIRS while they were away.
+
+The listing runs in the background, as in the startup scan.  Rows of
+deleted files are removed only under a directory that has files: an
+empty one may be a mount point whose volume is gone."
+  (vulpea-db-sync--scan-files-async
+   dirs
+   (lambda (files)
+     (when vulpea-db-autosync-mode
+       ;; A directory may have been removed from the list meanwhile
+       (unless (seq-every-p (lambda (dir)
+                              (member dir vulpea-db-sync-directories))
+                            dirs)
+         (setq dirs (seq-intersection dirs vulpea-db-sync-directories)
+               files (seq-filter #'vulpea-db-sync-tracked-file-p files)))
+       (dolist (dir dirs)
+         (let ((root (vulpea-db-sync--normalize-directory dir)))
+           (when (seq-some (lambda (file)
+                             (vulpea-db-sync--under-directory-p file root))
+                           files)
+             (vulpea-db-sync--cleanup-deleted-files-using files root))))
+       (condition-case err
+           (vulpea-db-sync--check-dir-locals files)
+         (error
+          (message "Vulpea: dir-locals check failed: %s"
+                   (error-message-string err))))
+       (dolist (file files)
+         (vulpea-db-sync--enqueue file))))))
+
+(defun vulpea-db-sync--announce-emptied-roots (removed tracked)
+  "Announce sync directories that lost all of their database entries.
+
+REMOVED lists the paths removed from the database and TRACKED the
+paths it had before.  Returns the members of REMOVED that are not
+covered by an announcement.
+
+This is a plain `message', not subject to `vulpea-db-sync-verbose':
+every note of a directory leaving the database usually means that a
+disk is not there."
+  (when removed
+    (let ((gone (make-hash-table :test 'equal :size (length removed))))
+      (dolist (path removed)
+        (puthash path t gone))
+      (dolist (dir vulpea-db-sync-directories)
+        (let* ((root (vulpea-db-sync--normalize-directory dir))
+               (under-p (lambda (path)
+                          (vulpea-db-sync--under-directory-p path root)))
+               (lost (seq-filter under-p removed)))
+          (when (and lost
+                     (seq-every-p (lambda (path)
+                                    (or (gethash path gone)
+                                        (not (funcall under-p path))))
+                                  tracked))
+            (message "Vulpea: Removed all %d file%s under %s from database (%s)"
+                     (length lost) (if (cdr lost) "s" "")
+                     (abbreviate-file-name root)
+                     (if (vulpea-db-sync--reachable-p dir)
+                         "none left on disk"
+                       "directory is unreachable"))
+            (setq removed (seq-remove under-p removed)))))))
+  removed)
+
+(defun vulpea-db-sync--report-deleted (deleted tracked)
+  "Report that DELETED paths were removed from the database.
+TRACKED lists the paths it had before."
+  (when-let* ((rest (vulpea-db-sync--announce-emptied-roots deleted tracked)))
+    (vulpea-db-sync--message "Vulpea: Removed %d deleted file%s from database"
+                             (length rest) (if (cdr rest) "s" ""))))
+
 ;;; Core Functions
 
 (defun vulpea-db-sync--effective-scan-mode ()
@@ -580,11 +810,17 @@ deleted files, and enqueueing are all performed asynchronously via
 a subprocess.  The `blocking' mode still scans synchronously."
   (let ((t-total (current-time))
         (scan-mode (vulpea-db-sync--effective-scan-mode))
+        roots
         t-phase)
 
     ;; Kill stale scan subprocess from previous activation
-    (when-let* ((proc (get-process "vulpea-scan")))
-      (delete-process proc))
+    (vulpea-db-sync--cancel-scan)
+
+    ;; An earlier activation may have warned about other directories
+    (setq vulpea-db-sync--reported-roots nil
+          vulpea-db-sync--complained-roots nil
+          roots (vulpea-db-sync--reachable-roots))
+    (vulpea-db-sync--start-root-check)
 
     ;; Start idle timer immediately (so queue is ready to process)
     (unless vulpea-db-sync--idle-timer
@@ -624,8 +860,7 @@ a subprocess.  The `blocking' mode still scans synchronously."
           (when vulpea-db-sync-debug
             (message "[vulpea-sync] watch-directory: skipped (fswatch active)"))
         (when vulpea-db-sync-directories
-          (dolist (dir vulpea-db-sync-directories)
-            (vulpea-db-sync--watch-directory dir 'root))
+          (mapc #'vulpea-db-sync--watch-root roots)
           (setq watcher-count (length vulpea-db-sync--watchers)))
         (when vulpea-db-sync-debug
           (message "[vulpea-sync] watch-directory: %.0fms (%d watchers)"
@@ -692,14 +927,13 @@ a subprocess.  The `blocking' mode still scans synchronously."
            ;; scan itself cannot be lost to the auxiliary check
            (condition-case err
                (vulpea-db-sync--check-dir-locals
-                (mapcan #'vulpea-db-sync--list-org-files
-                        vulpea-db-sync-directories))
+                (mapcan #'vulpea-db-sync--list-org-files roots))
              (error
               (message "Vulpea: dir-locals check failed: %s"
                        (error-message-string err))))
            (setq t-phase (current-time))
            (let ((vulpea-db-sync--blocking t))
-             (dolist (dir vulpea-db-sync-directories)
+             (dolist (dir roots)
                (vulpea-db-sync-update-directory dir)))
            (when vulpea-db-sync-debug
              (message "[vulpea-sync] blocking-scan: %.0fms"
@@ -731,7 +965,7 @@ a subprocess.  The `blocking' mode still scans synchronously."
         ;; A blocking start promises a current database on return,
         ;; migrations included
         (let ((vulpea-db-sync--blocking (eq scan-mode 'blocking)))
-          (dolist (dir vulpea-db-sync-directories)
+          (dolist (dir roots)
             (vulpea-db-sync-update-directory dir 'force)))))
 
     (when vulpea-db-sync-debug
@@ -751,8 +985,15 @@ a subprocess.  The `blocking' mode still scans synchronously."
   (setq vulpea-db-sync--watchers nil)
 
   ;; Stop background scan subprocess if running
-  (when-let* ((proc (get-process "vulpea-scan")))
-    (delete-process proc))
+  (vulpea-db-sync--cancel-scan)
+
+  ;; Stop looking for directories that come back
+  (when vulpea-db-sync--root-timer
+    (cancel-timer vulpea-db-sync--root-timer)
+    (setq vulpea-db-sync--root-timer nil))
+  (setq vulpea-db-sync--root-devices nil
+        vulpea-db-sync--reported-roots nil
+        vulpea-db-sync--complained-roots nil)
 
   ;; Stop the extraction worker
   (remove-hook 'vulpea-db-worker-done-functions
@@ -814,8 +1055,21 @@ configured name before they reach the database."
     (dolist (subdir (directory-files dir t "\\`[^.]" t))
       (when (and (file-directory-p subdir)
                  (not (file-symlink-p subdir))
-                 (not (string-match-p "/\\.git/" subdir)))
+                 (not (string-match-p "/\\.git/" subdir))
+                 (vulpea-db-sync--reachable-p subdir))
         (vulpea-db-sync--watch-directory subdir)))))
+
+(defun vulpea-db-sync--watch-root (dir)
+  "Watch the sync directory DIR, reporting a failure as a warning.
+A directory that cannot be watched must not keep the others from
+being synced."
+  (condition-case err
+      (vulpea-db-sync--watch-directory dir 'root)
+    (error
+     (display-warning 'vulpea
+                      (format "Cannot watch %s: %s"
+                              dir (error-message-string err))
+                      :warning))))
 
 (defun vulpea-db-sync--watch-file (path)
   "Watch file at PATH for change."
@@ -882,7 +1136,9 @@ and prevents tilde-vs-absolute mismatches in database queries."
                           "\\|")))
     (mapcar #'vulpea-db-normalize-path
             (seq-filter #'vulpea-db-sync--org-file-p
-                        (directory-files-recursively dir regex)))))
+                        ;; One unreadable subdirectory (lost+found on
+                        ;; an external disk) is skipped, not an error
+                        (directory-files-recursively dir regex nil t)))))
 
 (defun vulpea-db-sync--parse-scan-output (output)
   "Return the tracked org files listed in OUTPUT, one path per line.
@@ -913,62 +1169,117 @@ ever means fd, while plain fd may be the file manager."
   (or (executable-find "fdfind")
       (executable-find "fd")))
 
+(defun vulpea-db-sync--scan-command (dir)
+  "Return the command that lists org files under DIR, an absolute path.
+Uses fd, or find when fd is not installed."
+  (let ((extensions (vulpea-db--all-extensions))
+        (fd (vulpea-db-sync--fd-executable)))
+    (if fd
+        (append (list fd "--type" "f")
+                (mapcan (lambda (ext)
+                          (list "--extension" (substring ext 1)))
+                        extensions)
+                (list "--hidden" "--no-ignore"
+                      "--exclude" ".*"
+                      "." dir))
+      (let* ((name-args
+              (mapcar (lambda (ext)
+                        (list "-name" (concat "*" ext)))
+                      extensions))
+             (name-clause
+              (cl-loop for args in name-args
+                       for first = t then nil
+                       append (if first args (cons "-o" args)))))
+        ;; The trailing slash makes find descend into a configured
+        ;; directory that is itself a symlink (find without -H/-L
+        ;; examines the link and stops; fd follows the search root on
+        ;; its own)
+        (append (list "find" (file-name-as-directory dir)
+                      "-type" "f")
+                (if (> (length name-args) 1)
+                    (append '("(") name-clause '(")"))
+                  name-clause)
+                (list "-not" "-path" "*/.*"))))))
+
+(defun vulpea-db-sync--cancel-scan ()
+  "Stop the listing subprocess, if any, without calling its callback."
+  (when-let* ((proc (get-process "vulpea-scan")))
+    ;; The sentinel would take the kill for a failed listing and go on
+    ;; to the next directory
+    (set-process-sentinel proc #'ignore)
+    (delete-process proc)
+    ;; It may have been a poll, whose callback resets this
+    (setq vulpea-db-sync--poll-scan-in-progress nil)))
+
 (defun vulpea-db-sync--scan-files-async (dirs callback)
   "List org files in DIRS asynchronously, call CALLBACK with file list.
 
 Uses fd (or find as fallback) subprocess to avoid blocking Emacs.
-CALLBACK receives a list of absolute file paths."
-  (let* ((chunks nil)
-         (dir (car dirs))
-         (expanded-dir (expand-file-name dir))
-         (extensions (vulpea-db--all-extensions))
-         (fd (vulpea-db-sync--fd-executable))
-         (cmd (if fd
-                  (append (list fd "--type" "f")
-                          (mapcan (lambda (ext)
-                                    (list "--extension" (substring ext 1)))
-                                  extensions)
-                          (list "--hidden" "--no-ignore"
-                                "--exclude" ".*"
-                                "." expanded-dir))
-                (let* ((name-args
-                        (mapcar (lambda (ext)
-                                  (list "-name" (concat "*" ext)))
-                                extensions))
-                       (name-clause
-                        (cl-loop for args in name-args
-                                 for first = t then nil
-                                 append (if first args (cons "-o" args)))))
-                  ;; The trailing slash makes find descend into a
-                  ;; configured directory that is itself a symlink
-                  ;; (find without -H/-L examines the link and stops;
-                  ;; fd follows the search root on its own)
-                  (append (list "find" (file-name-as-directory expanded-dir)
-                                "-type" "f")
-                          (if (> (length name-args) 1)
-                              (append '("(") name-clause '(")"))
-                            name-clause)
-                          (list "-not" "-path" "*/.*"))))))
+CALLBACK receives a list of absolute file paths.
+
+An unreachable directory is skipped, and one that could not be read
+in full contributes the files that were found.  Both end up in
+`vulpea-db-sync--incomplete-roots', so CALLBACK can tell a deleted
+file from one that was not listed."
+  (setq vulpea-db-sync--incomplete-roots nil)
+  (let (roots)
+    (dolist (dir (mapcar #'expand-file-name dirs))
+      ;; Looking at a remote directory may open a connection, on every
+      ;; poll; the subprocess fails on it soon enough
+      (if (or (file-remote-p dir) (vulpea-db-sync--reachable-p dir))
+          (push dir roots)
+        (push dir vulpea-db-sync--incomplete-roots)))
+    (if roots
+        (vulpea-db-sync--scan-roots-async (nreverse roots) nil callback)
+      (run-at-time 0 nil callback nil))))
+
+(defun vulpea-db-sync--scan-roots-async (roots listed callback)
+  "List org files in ROOTS one after another, then call CALLBACK.
+
+ROOTS are absolute paths.  LISTED holds the file lists of the
+directories already done, last one first."
+  (let ((root (car roots))
+        (chunks nil)
+        ;; A subprocess cannot start in a directory that is gone, and
+        ;; the current buffer may well visit a file on the lost volume
+        (default-directory "/"))
     (make-process
      :name "vulpea-scan"
-     :command cmd
+     :command (vulpea-db-sync--scan-command root)
      :connection-type 'pipe
      :noquery t
      ;; Chunks are joined once at the end: appending each chunk to
      ;; the output read so far copies it again on every read
      :filter (lambda (_proc output)
                (push output chunks))
-     :sentinel (lambda (_proc event)
-                 (when (string-prefix-p "finished" event)
-                   (let ((files (vulpea-db-sync--parse-scan-output
-                                 (apply #'concat (nreverse chunks)))))
-                     (if (cdr dirs)
-                         ;; More directories to scan
-                         (vulpea-db-sync--scan-files-async
-                          (cdr dirs)
-                          (lambda (more-files)
-                            (funcall callback (append files more-files))))
-                       (funcall callback files))))))))
+     :sentinel
+     (lambda (proc event)
+       (unless (process-live-p proc)
+         (let ((output (apply #'concat (nreverse chunks))))
+           (unless (string-prefix-p "finished" event)
+             (vulpea-db-sync--scan-failed root event output))
+           (push (vulpea-db-sync--parse-scan-output output) listed)
+           (if (cdr roots)
+               (vulpea-db-sync--scan-roots-async (cdr roots) listed callback)
+             (funcall callback (apply #'append (nreverse listed))))))))))
+
+(defun vulpea-db-sync--scan-failed (root event output)
+  "Note that listing ROOT ended with EVENT after printing OUTPUT.
+
+Also happens when a single subdirectory cannot be read.  Reported once
+per directory, since polling lists it again every few seconds."
+  (push root vulpea-db-sync--incomplete-roots)
+  (unless (member root vulpea-db-sync--complained-roots)
+    (push root vulpea-db-sync--complained-roots)
+    ;; Errors share the pipe with the listing
+    (let ((complaint (seq-find (lambda (line)
+                                 (not (file-name-absolute-p line)))
+                               (split-string output "\n" t))))
+      (message "Vulpea: could not list all files in %s (%s)"
+               root
+               (concat (string-trim event)
+                       (when complaint
+                         (concat ": " (string-trim complaint))))))))
 
 (defun vulpea-db-sync--drop-from-queue (path)
   "Remove PATH from the pending queue."
@@ -1012,6 +1323,7 @@ all files under that directory are removed."
   (vulpea-db-sync--drop-from-queue path)
   (vulpea-db-sync--unwatch-file path)
   (let ((db (vulpea-db))
+        (removed nil)
         (vulpea-db--pending-removal-announcements nil))
     (vulpea-db--with-transaction db
       ;; Try exact match first
@@ -1037,14 +1349,20 @@ all files under that directory are removed."
             (vulpea-db--unregister-id-locations ids file-path))
           ;; One announcement per tracked file under the directory,
           ;; never one for the directory itself.
-          (vulpea-db--announce-removal file-path))
+          (vulpea-db--announce-removal file-path)
+          (push file-path removed))
         (emacsql db [:delete :from files :where (glob path $s1)]
                  glob-pattern)
         ;; Dir-locals rows under a removed directory are gone too; no
         ;; reaction needed, there is nothing left under them to re-index
         (emacsql db [:delete :from dir-locals-files :where (glob path $s1)]
                  glob-pattern)))
-    (vulpea-db--flush-removal-announcements)))
+    (vulpea-db--flush-removal-announcements)
+    (when (and removed
+               (seq-some (lambda (dir)
+                           (vulpea-db-sync--same-directory-p dir path))
+                         vulpea-db-sync-directories))
+      (vulpea-db-sync--announce-emptied-roots removed removed))))
 
 (defun vulpea-db-sync--file-notify-callback (event)
   "Handle file notification EVENT."
@@ -1781,21 +2099,19 @@ Returns count of removed files."
   (let* ((db (vulpea-db))
          (all-paths (mapcar #'car (emacsql db [:select path :from files])))
          (vulpea-db--pending-removal-announcements nil)
-         (deleted 0))
+         (deleted nil))
     (vulpea-db-sync--flushing-deferred-claimants
       (vulpea-db--with-transaction db
         (dolist (path all-paths)
           (unless (file-exists-p path)
             (vulpea-db--forget-file path)
-            (setq deleted (1+ deleted))))
+            (push path deleted)))
         (vulpea-db-sync--purge-orphan-notes db)))
     (vulpea-db--flush-removal-announcements)
-    (when (> deleted 0)
-      (vulpea-db-sync--message "Vulpea: Removed %d deleted file%s from database"
-                               deleted (if (= deleted 1) "" "s")))
-    deleted))
+    (vulpea-db-sync--report-deleted deleted all-paths)
+    (length deleted)))
 
-(defun vulpea-db-sync--cleanup-deleted-files-using (existing-files)
+(defun vulpea-db-sync--cleanup-deleted-files-using (existing-files &optional dir)
   "Remove DB entries for files not in EXISTING-FILES list.
 
 EXISTING-FILES is a list of absolute paths known to exist on disk
@@ -1808,13 +2124,23 @@ taken is live yet absent from it.  An untracked path is removed whether
 or not it exists, since a file outside the synced directories is gone
 as far as the database is concerned.
 
+When DIR is non-nil, only rows under it are considered, without those
+of a root nested in it that is unreachable.  DIR must be in the
+normalized form of `vulpea-db-sync--normalize-directory'.
+
 Returns count of removed files."
   (vulpea-db-sync--purge-denormalized-rows)
   (let* ((db (vulpea-db))
          (existing-set (make-hash-table :test 'equal :size (length existing-files)))
          (all-paths (mapcar #'car (emacsql db [:select path :from files])))
          (vulpea-db--pending-removal-announcements nil)
-         (deleted 0))
+         (deleted nil))
+    (when dir
+      (setq all-paths (vulpea-db-sync--drop-unlisted
+                       (seq-filter
+                        (lambda (path)
+                          (vulpea-db-sync--under-directory-p path dir))
+                        all-paths))))
     ;; Build set of existing files for O(1) lookup.  Canonicalize:
     ;; the list typically comes from an fd/find subprocess, whose
     ;; output bypasses filename decoding.
@@ -1827,13 +2153,11 @@ Returns count of removed files."
                       (and (vulpea-db-sync-tracked-file-p path)
                            (file-exists-p path)))
             (vulpea-db--forget-file path)
-            (setq deleted (1+ deleted))))
+            (push path deleted)))
         (vulpea-db-sync--purge-orphan-notes db)))
     (vulpea-db--flush-removal-announcements)
-    (when (> deleted 0)
-      (vulpea-db-sync--message "Vulpea: Removed %d deleted file%s from database"
-                               deleted (if (= deleted 1) "" "s")))
-    deleted))
+    (vulpea-db-sync--report-deleted deleted all-paths)
+    (length deleted)))
 
 (defun vulpea-db-sync-tracked-file-p (path)
   "Return non-nil when PATH lives under a synced directory.
@@ -2122,7 +2446,8 @@ The very first run only establishes a baseline without reacting:
 tracking started\", and reacting would force a redundant second pass
 over every fresh database.  Tracked rows whose file is gone are
 dropped - with a reaction when the file lived under a sync root
-\(deleted while Emacs was closed), silently when the row is out of
+\(deleted while Emacs was closed; kept when the root is unreachable),
+silently when the row is out of
 scope entirely (sync directories narrowed).
 
 Called from the startup scan, `vulpea-db-sync-full-scan' and the
@@ -2150,7 +2475,10 @@ polling backend; live file watchers react through
           (cond
            ((not (vulpea-db-sync-tracked-file-p path))
             (vulpea-db--delete-dir-locals-hash path))
-           ((not (file-exists-p path))
+           ((file-exists-p path))
+           ;; An unreachable root says nothing about its files.  Losing
+           ;; the hash would re-index the whole root when it is back
+           ((vulpea-db-sync--drop-unlisted (list path))
             (vulpea-db--delete-dir-locals-hash path)
             (push (cons path 'deleted) changes)))))
       (if (not baseline)
@@ -2260,13 +2588,16 @@ Examples:
 
 Also performs cleanup of:
 - Deleted files (no longer exist on disk)
-- Untracked files (outside `vulpea-db-sync-directories')"
+- Untracked files (outside `vulpea-db-sync-directories')
+
+An unreachable sync directory is reported and skipped."
   (interactive "P")
   (unless vulpea-db-sync-directories
     (user-error "No sync directories configured. Set `vulpea-db-sync-directories'"))
 
   ;; Decode argument (handle both prefix args and symbols)
-  (let ((force (or (eq arg 'force) arg)))
+  (let ((force (or (eq arg 'force) arg))
+        (roots (vulpea-db-sync--reachable-roots 'again)))
 
     ;; Cleanup deleted and untracked files
     (vulpea-db-sync--cleanup-deleted-files)
@@ -2279,17 +2610,16 @@ Also performs cleanup of:
       (let ((vulpea-db-sync-reindex-on-dir-locals-change
              (if force nil vulpea-db-sync-reindex-on-dir-locals-change)))
         (vulpea-db-sync--check-dir-locals
-         (mapcan #'vulpea-db-sync--list-org-files
-                 vulpea-db-sync-directories)))
+         (mapcan #'vulpea-db-sync--list-org-files roots)))
 
       ;; Scan directories
       (if force
           (progn
             (vulpea-db-sync--message "Vulpea: Starting FORCE scan (re-indexing all files)...")
-            (dolist (dir vulpea-db-sync-directories)
+            (dolist (dir roots)
               (vulpea-db-sync-update-directory dir 'force)))
         ;; Smart detection
-        (dolist (dir vulpea-db-sync-directories)
+        (dolist (dir roots)
           (vulpea-db-sync-update-directory dir))))))
 
 (defun vulpea-db-sync-update-file (path)
@@ -2450,7 +2780,8 @@ not go on as if it were current."
 Like `vulpea-db-sync-full-scan' with change detection, except that
 rows of files outside the sync directories are kept (only deleted
 files are forgotten), and directories that do not exist are skipped."
-  (let ((dirs (seq-filter #'file-directory-p vulpea-db-sync-directories)))
+  (let ((dirs (seq-filter #'vulpea-db-sync--reachable-p
+                          vulpea-db-sync-directories)))
     (vulpea-db-sync--cleanup-deleted-files)
     (vulpea-db-sync--check-dir-locals
      (mapcan #'vulpea-db-sync--list-org-files dirs))
@@ -2775,33 +3106,23 @@ other start may run with other arguments or a fixed fswatch, so it
 forgets the failed starts counted so far."
   (when (and vulpea-db-sync-directories
              (not vulpea-db-sync--fswatch-process))
-    (let* ((expanded-dirs (mapcar #'expand-file-name vulpea-db-sync-directories))
-           (valid-dirs nil)
-           (invalid-dirs nil))
-      ;; Separate valid and invalid directories
-      (dolist (dir expanded-dirs)
-        (if (file-directory-p dir)
-            (push dir valid-dirs)
-          (push dir invalid-dirs)))
-
-      ;; Warn about invalid directories
-      (when invalid-dirs
-        (display-warning 'vulpea
-                         (format "Ignoring non-existent directories: %s"
-                                 (string-join (nreverse invalid-dirs) ", "))
-                         :warning))
+    (let ((valid-dirs (mapcar #'expand-file-name
+                              (vulpea-db-sync--reachable-roots)))
+          ;; The current buffer may visit a file on a lost volume, and
+          ;; a process cannot start in a directory that is gone
+          (default-directory "/"))
 
       ;; Only setup fswatch if there are valid directories
       (when valid-dirs
         ;; The Cygwin build of fswatch needs `/cygdrive/' paths; the
         ;; native build (and every non-Windows platform) takes the
-        ;; directories as-is.  `file-directory-p' above ran on the
-        ;; native paths, so translate only what we hand to the process.
+        ;; directories as-is.  The check above ran on the native
+        ;; paths, so translate only what we hand to the process.
         (let ((command-dirs
                (if (eq (vulpea-db-sync--fswatch-resolve-style) 'cygwin)
                    (mapcar #'vulpea-db-sync--fswatch-to-cygwin-path
-                           (nreverse valid-dirs))
-                 (nreverse valid-dirs))))
+                           valid-dirs)
+                 valid-dirs)))
           (unless retry
             (setq vulpea-db-sync--fswatch-failed-starts 0
                   vulpea-db-sync--fswatch-failure nil))
@@ -3077,8 +3398,7 @@ next time external monitoring starts."
      :warning)
     (when fallback
       (vulpea-db-sync--setup-polling)
-      (dolist (dir vulpea-db-sync-directories)
-        (vulpea-db-sync--watch-directory dir 'root)))))
+      (mapc #'vulpea-db-sync--watch-root vulpea-db-sync-directories))))
 
 (defun vulpea-db-sync--setup-polling ()
   "Setup polling-based external monitoring.
@@ -3086,33 +3406,23 @@ next time external monitoring starts."
 No-op when a timer is already running, so repeated calls do not
 leak orphaned polling timers."
   (when (and vulpea-db-sync-directories
-             (not vulpea-db-sync--poll-timer))
-    (let* ((expanded-dirs (mapcar #'expand-file-name vulpea-db-sync-directories))
-           (valid-dirs (seq-filter #'file-directory-p expanded-dirs))
-           (invalid-dirs (seq-remove #'file-directory-p expanded-dirs)))
-      ;; Warn about invalid directories
-      (when invalid-dirs
-        (display-warning 'vulpea
-                         (format "Ignoring non-existent directories: %s"
-                                 (string-join invalid-dirs ", "))
-                         :warning))
-
-      ;; Only setup polling if there are valid directories
-      (when valid-dirs
-        ;; The first poll records the baseline from its own listing:
-        ;; statting the collection here would block activation (about
-        ;; 1.5s at 100k files)
-        (clrhash vulpea-db-sync--file-attributes)
-        (setq vulpea-db-sync--poll-baseline (float-time)
-              vulpea-db-sync--poll-not-before 0
-              vulpea-db-sync--poll-cost nil)
-        ;; Start polling timer
-        (setq vulpea-db-sync--poll-timer
-              (run-with-timer vulpea-db-sync-poll-interval
-                              vulpea-db-sync-poll-interval
-                              #'vulpea-db-sync--check-external-changes))
-        (vulpea-db-sync--message "Vulpea: Started polling for external changes every %s seconds"
-                                 vulpea-db-sync-poll-interval)))))
+             (not vulpea-db-sync--poll-timer)
+             ;; Only setup polling if there are valid directories
+             (vulpea-db-sync--reachable-roots))
+    ;; The first poll records the baseline from its own listing:
+    ;; statting the collection here would block activation (about
+    ;; 1.5s at 100k files)
+    (clrhash vulpea-db-sync--file-attributes)
+    (setq vulpea-db-sync--poll-baseline (float-time)
+          vulpea-db-sync--poll-not-before 0
+          vulpea-db-sync--poll-cost nil)
+    ;; Start polling timer
+    (setq vulpea-db-sync--poll-timer
+          (run-with-timer vulpea-db-sync-poll-interval
+                          vulpea-db-sync-poll-interval
+                          #'vulpea-db-sync--check-external-changes))
+    (vulpea-db-sync--message "Vulpea: Started polling for external changes every %s seconds"
+                             vulpea-db-sync-poll-interval)))
 
 (defun vulpea-db-sync--update-file-attributes-cache (&optional dirs)
   "Update cache of file attributes for all org files.
@@ -3176,6 +3486,34 @@ Detects three types of changes:
                      (+ start (/ vulpea-db-sync--poll-cost
                                  vulpea-db-sync--poll-max-share)))))))))))
 
+(defun vulpea-db-sync--drop-unlisted (paths)
+  "Return PATHS without those a listing had no chance to include.
+
+PATHS are missing from the last listing.  Under a sync directory that
+is unreachable that says nothing about them: the volume is gone, not
+the files.  Under one that could not be read in full they are looked
+up on disk."
+  (when paths
+    (let (away partial)
+      (dolist (dir vulpea-db-sync-directories)
+        (cond
+         ((not (vulpea-db-sync--reachable-p dir))
+          (push (vulpea-db-sync--normalize-directory dir) away))
+         ((member (expand-file-name dir) vulpea-db-sync--incomplete-roots)
+          (push (vulpea-db-sync--normalize-directory dir) partial))))
+      (if (not (or away partial))
+          paths
+        (let ((under-p (lambda (path dirs)
+                         (seq-some
+                          (lambda (dir)
+                            (vulpea-db-sync--under-directory-p path dir))
+                          dirs))))
+          (seq-remove (lambda (path)
+                        (or (funcall under-p path away)
+                            (and (funcall under-p path partial)
+                                 (file-exists-p path))))
+                      paths))))))
+
 (defun vulpea-db-sync--check-external-changes-with-files (files)
   "Compare FILES against cached mtimes and enqueue modified ones.
 
@@ -3221,9 +3559,13 @@ just the files modified since polling started are queued."
                  (unless (gethash path seen)
                    (push path removed)))
                vulpea-db-sync--file-attributes)
-      (dolist (path removed)
-        (remhash path vulpea-db-sync--file-attributes)
-        (vulpea-db-sync--handle-removed-file path)))
+      (setq removed (vulpea-db-sync--drop-unlisted removed))
+      (let ((tracked (when removed
+                       (hash-table-keys vulpea-db-sync--file-attributes))))
+        (dolist (path removed)
+          (remhash path vulpea-db-sync--file-attributes)
+          (vulpea-db-sync--handle-removed-file path))
+        (vulpea-db-sync--announce-emptied-roots removed tracked)))
     ;; Diff dir-locals files alongside the org files (the polling
     ;; backend is the only external monitor here, so nothing else
     ;; would notice their changes)

@@ -291,6 +291,40 @@ Notes behind such links need their real location (or the link
 itself) listed in =vulpea-db-sync-directories=.
 
 
+*** F. Sync roots that come and go
+
+A root may be unreachable: a typo, an unplugged disk, a network mount
+that is down.  Everything that walks the roots skips such a root, and
+=vulpea-db-sync--reachable-roots= reports it once.  The listing goes on
+to the next root when =fd= or =find= fails on one, and records it in
+=vulpea-db-sync--incomplete-roots=, so a poll does not take files that
+were not listed for deleted ones.  This relies on the exit code, and
+=fd= exits with 0 when it skips a subdirectory it may not read.
+
+Watchers do not survive an unmount, so a timer looks at the roots:
+
+#+begin_example
+Timer fires every vulpea-db-sync-root-check-interval seconds
+  │
+  └─ vulpea-db-sync--check-roots
+      ├─ Guard: wait while a listing is running
+      ├─ Compare the device of each root with the last known one
+      │   (nil when unreachable)
+      ├─ Newly unreachable → one warning, database untouched
+      └─ Reachable again, or on another device
+          ├─ Watch it again (fswatch is relaunched)
+          └─ List it in a subprocess, then
+              ├─ Cleanup deleted files under it (skipped when it is
+              │  empty: the volume may be the thing that is gone)
+              ├─ Diff dir-locals hashes
+              └─ Enqueue its files for change detection
+#+end_example
+
+The device number is what tells a mounted volume from the empty mount
+point it leaves behind.  It stays the same when a volume is unmounted
+and mounted again between two checks, so that goes unnoticed.  Remote
+and relative roots are not checked.
+
 ** 6. Autosync Startup (async mode)
 
 #+begin_example
@@ -299,6 +333,7 @@ vulpea-db-autosync-mode +1
   └─ vulpea-db-sync--start
       │
       ├─ Start idle timer (queue ready to process)
+      ├─ Report unreachable roots, start checking roots (5F)
       ├─ Start external monitoring (fswatch/poll)
       ├─ Setup directory watchers (filenotify)
       │
