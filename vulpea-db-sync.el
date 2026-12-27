@@ -409,6 +409,10 @@ Reset when async processing completes.")
   "Total number of files actually updated in current async batch.
 Reset when async processing completes.")
 
+(defvar vulpea-db-sync--failed-total 0
+  "Total number of files that failed to index in current async batch.
+Reset when async processing completes.")
+
 (defvar vulpea-db-sync--sync-start-time nil
   "Start time of current sync phase.")
 
@@ -420,6 +424,9 @@ Reset when async processing completes.")
 
 (defvar vulpea-db-sync--async-unchanged 0
   "Files the worker completed without changes in the current burst.")
+
+(defvar vulpea-db-sync--async-failed 0
+  "Files neither the worker nor the session could index in this burst.")
 
 (defvar vulpea-db-sync--async-start-time nil
   "Start time of the current background extraction burst.")
@@ -437,12 +444,42 @@ Completion summaries are shown only while this is set, so a sync
 that was never announced (one file, as after a save) ends silently.
 Cleared once both the queue and the worker are done with the burst.")
 
+(defvar vulpea-db-sync--not-indexed (make-hash-table :test 'equal)
+  "Paths the current sync failed to index, in the session or the worker.
+A path leaves the table when a later try succeeds.  What is left at
+the end of the sync goes into one warning, see
+`vulpea-db-sync--warn-not-indexed'.")
+
+(defvar vulpea-db-sync--hold-warning nil
+  "Non-nil while the warning about failed files has to wait.
+Bound by `vulpea-db-sync--with-one-warning'.")
+
 (defcustom vulpea-db-sync-debug nil
   "When non-nil, log timing information for sync operations."
   :type 'boolean
   :group 'vulpea-db-sync)
 
 ;;; Mode
+
+(defmacro vulpea-db-sync--with-one-warning (&rest body)
+  "Run BODY, then warn once about all the files it failed to index.
+For work done in several passes, such as one per sync directory.  When
+an announced sync is still going on, its end gives the warning.  Calls
+nest: the outermost one warns.  When BODY exits early (a quit, a locked
+database) the files are forgotten, so a later sync does not report
+them."
+  (declare (indent 0) (debug t))
+  (let ((finished (make-symbol "finished")))
+    `(let ((,finished nil))
+       (unwind-protect
+           (prog1 (let ((vulpea-db-sync--hold-warning t))
+                    ,@body)
+             (setq ,finished t))
+         (unless (or vulpea-db-sync--hold-warning
+                     vulpea-db-sync--announced)
+           (if ,finished
+               (vulpea-db-sync--warn-not-indexed)
+             (clrhash vulpea-db-sync--not-indexed)))))))
 
 ;;;###autoload
 (define-minor-mode vulpea-db-autosync-mode
@@ -461,7 +498,8 @@ When disabled:
   :global t
   :group 'vulpea-db-sync
   (if vulpea-db-autosync-mode
-      (vulpea-db-sync--start)
+      (vulpea-db-sync--with-one-warning
+        (vulpea-db-sync--start))
     (vulpea-db-sync--stop)))
 
 ;;; Utilities
@@ -722,6 +760,7 @@ a subprocess.  The `blocking' mode still scans synchronously."
   (setq vulpea-db-sync--async-dispatched 0
         vulpea-db-sync--async-applied 0
         vulpea-db-sync--async-unchanged 0
+        vulpea-db-sync--async-failed 0
         vulpea-db-sync--async-completed 0
         vulpea-db-sync--async-start-time nil
         vulpea-db-sync--announced nil)
@@ -1255,6 +1294,40 @@ other half keeps it busy."
   (min vulpea-db-sync-batch-size
        (max 1 (/ vulpea-db-worker-max-in-flight 2))))
 
+(defun vulpea-db-sync--format-counts (updated unchanged failed)
+  "Format UPDATED, UNCHANGED and FAILED file counts for a status line.
+FAILED is left out when it is zero."
+  (concat (format "%d updated, %d unchanged" updated unchanged)
+          (if (> failed 0) (format ", %d failed" failed) "")))
+
+(defun vulpea-db-sync--warn-not-indexed ()
+  "Warn about the files in `vulpea-db-sync--not-indexed' and forget them.
+Files deleted since they failed do not count.  Does nothing when there
+are none, or while the warning is held."
+  (unless vulpea-db-sync--hold-warning
+    (let ((count (seq-count #'file-exists-p
+                            (hash-table-keys vulpea-db-sync--not-indexed))))
+      (clrhash vulpea-db-sync--not-indexed)
+      (when (> count 0)
+        (display-warning
+         'vulpea
+         (format (concat "%d file%s could not be indexed, so the database is "
+                         "missing their notes or has old versions of them.  "
+                         "See the *Messages* buffer for the errors.")
+                 count (if (= count 1) "" "s"))
+         :warning)))))
+
+(defun vulpea-db-sync--end-announced ()
+  "End the current sync once the queue and the worker are done with it.
+Files that failed get one warning for the whole sync.  A sync that was
+not announced ends silently; the error itself was shown already."
+  (let ((announced vulpea-db-sync--announced))
+    (setq vulpea-db-sync--announced nil)
+    (cond
+     (announced (vulpea-db-sync--warn-not-indexed))
+     ((not vulpea-db-sync--hold-warning)
+      (clrhash vulpea-db-sync--not-indexed)))))
+
 (defun vulpea-db-sync--end-run ()
   "Reset the bookkeeping of a queue run that has ended.
 The next batch then starts a new run, with its own announcement.  The
@@ -1263,10 +1336,11 @@ worker done handler clears it with its completion summary."
   (setq vulpea-db-sync--queue-total 0
         vulpea-db-sync--processed-total 0
         vulpea-db-sync--updated-total 0
+        vulpea-db-sync--failed-total 0
         vulpea-db-sync--sync-start-time nil)
+  (clrhash vulpea-db-sync--queue-set)
   (when (zerop vulpea-db-sync--async-dispatched)
-    (setq vulpea-db-sync--announced nil))
-  (clrhash vulpea-db-sync--queue-set))
+    (vulpea-db-sync--end-announced)))
 
 (defun vulpea-db-sync--end-run-if-drained ()
   "End the queue run when dropping entries left the queue empty.
@@ -1308,6 +1382,7 @@ where it would otherwise end."
                (db (vulpea-db))
                (updated 0)
                (unchanged 0)
+               (failed 0)
                (unchanged-paths nil)
                (dispatched 0))
 
@@ -1315,6 +1390,7 @@ where it would otherwise end."
           (when (zerop vulpea-db-sync--processed-total)
             (setq vulpea-db-sync--queue-total (length vulpea-db-sync--queue)
                   vulpea-db-sync--updated-total 0
+                  vulpea-db-sync--failed-total 0
                   vulpea-db-sync--sync-start-time (current-time))
             (when (and (> vulpea-db-sync--queue-total 1)
                        (not vulpea-db-sync--announced))
@@ -1367,6 +1443,7 @@ where it would otherwise end."
                                   (when (zerop vulpea-db-sync--async-dispatched)
                                     (setq vulpea-db-sync--async-applied 0
                                           vulpea-db-sync--async-unchanged 0
+                                          vulpea-db-sync--async-failed 0
                                           vulpea-db-sync--async-start-time
                                           (current-time)))
                                   (vulpea-db-worker-request path force)
@@ -1393,6 +1470,7 @@ where it would otherwise end."
               (when sync-paths
                 (let ((updated-before updated)
                       (unchanged-before unchanged)
+                      (failed-before failed)
                       (unchanged-paths-before unchanged-paths))
                   (condition-case err
                       (vulpea-db-sync--flushing-deferred-claimants
@@ -1408,13 +1486,17 @@ where it would otherwise end."
                                     (setq updated (1+ updated)))
                                    (t
                                     (setq unchanged (1+ unchanged))
-                                    (push path unchanged-paths))))
+                                    (push path unchanged-paths)))
+                                  (remhash path vulpea-db-sync--not-indexed))
                               (error
+                               (setq failed (1+ failed))
+                               (puthash path t vulpea-db-sync--not-indexed)
                                (message "Vulpea: Error updating %s: %s"
                                         path (error-message-string err)))))))
                     ((sqlite-locked-error emacsql-locked)
                      (setq updated updated-before
                            unchanged unchanged-before
+                           failed failed-before
                            unchanged-paths unchanged-paths-before)
                      (vulpea-db-sync--message
                       "Vulpea: database busy (%s), will retry %d files"
@@ -1427,13 +1509,15 @@ where it would otherwise end."
             (vulpea-db-sync--register-org-ids-for unchanged-paths))
 
           ;; Update totals
-          (setq vulpea-db-sync--processed-total (+ vulpea-db-sync--processed-total updated unchanged)
-                vulpea-db-sync--updated-total (+ vulpea-db-sync--updated-total updated))
+          (setq vulpea-db-sync--processed-total (+ vulpea-db-sync--processed-total
+                                                   updated unchanged failed)
+                vulpea-db-sync--updated-total (+ vulpea-db-sync--updated-total updated)
+                vulpea-db-sync--failed-total (+ vulpea-db-sync--failed-total failed))
 
           (when vulpea-db-sync-debug
-            (message "[vulpea-sync] batch: %.0fms (%d files, %d updated, %d unchanged, %d dispatched)"
+            (message "[vulpea-sync] batch: %.0fms (%d files, %d updated, %d unchanged, %d failed, %d dispatched)"
                      (* 1000 (float-time (time-subtract (current-time) vulpea-db-sync--batch-start-time)))
-                     batch-size updated unchanged dispatched))
+                     batch-size updated unchanged failed dispatched))
 
           ;; Report progress (synchronous processing only; background
           ;; extraction reports through the worker done hook)
@@ -1443,11 +1527,15 @@ where it would otherwise end."
                      (or (zerop (mod vulpea-db-sync--processed-total
                                      vulpea-db-sync-progress-interval))
                          (null vulpea-db-sync--queue)))
-            (vulpea-db-sync--message "Vulpea: Progress: %d/%d files (%d updated, %d unchanged)"
+            (vulpea-db-sync--message "Vulpea: Progress: %d/%d files (%s)"
                                      vulpea-db-sync--processed-total
                                      vulpea-db-sync--queue-total
-                                     vulpea-db-sync--updated-total
-                                     (- vulpea-db-sync--processed-total vulpea-db-sync--updated-total)))
+                                     (vulpea-db-sync--format-counts
+                                      vulpea-db-sync--updated-total
+                                      (- vulpea-db-sync--processed-total
+                                         vulpea-db-sync--updated-total
+                                         vulpea-db-sync--failed-total)
+                                      vulpea-db-sync--failed-total)))
 
           ;; Final summary when done.  Only an announced sync reports
           ;; completion: a single saved file syncs silently, so the
@@ -1458,11 +1546,15 @@ where it would otherwise end."
               (let ((duration (when vulpea-db-sync--sync-start-time
                                 (float-time (time-subtract (current-time)
                                                            vulpea-db-sync--sync-start-time)))))
-                (vulpea-db-sync--message "Vulpea: Sync complete - %d file%s (%d updated, %d unchanged%s)"
+                (vulpea-db-sync--message "Vulpea: Sync complete - %d file%s (%s%s)"
                                          vulpea-db-sync--processed-total
                                          (if (= vulpea-db-sync--processed-total 1) "" "s")
-                                         vulpea-db-sync--updated-total
-                                         (- vulpea-db-sync--processed-total vulpea-db-sync--updated-total)
+                                         (vulpea-db-sync--format-counts
+                                          vulpea-db-sync--updated-total
+                                          (- vulpea-db-sync--processed-total
+                                             vulpea-db-sync--updated-total
+                                             vulpea-db-sync--failed-total)
+                                          vulpea-db-sync--failed-total)
                                          (if duration
                                              (format ", %.2fs" duration)
                                            ""))))
@@ -1478,13 +1570,14 @@ where it would otherwise end."
               (run-with-timer vulpea-db-sync-batch-delay nil
                               #'vulpea-db-sync--process-queue)))))))
 
-(defun vulpea-db-sync--worker-done (_path status count)
+(defun vulpea-db-sync--worker-done (path status count)
   "Track background extraction completions for progress reporting.
 
 Registered on `vulpea-db-worker-done-functions' while autosync is
 enabled.  STATUS `stale' and `requeued' are terminal for the current
-dispatch - their retry re-enters the queue and counts anew.  COUNT is
-unused beyond distinguishing applied results.
+dispatch - their retry re-enters the queue and counts anew.  An
+`error' for a PATH that is gone is a deleted file, not a failure.
+COUNT is unused beyond distinguishing applied results.
 
 Emits the honest completion message: background sync complete only
 fires when the last in-flight file has actually landed in the
@@ -1497,7 +1590,13 @@ announced (see `vulpea-db-sync--announced')."
                       (1+ vulpea-db-sync--async-applied)))
       ('unchanged (setq vulpea-db-sync--async-unchanged
                         (1+ vulpea-db-sync--async-unchanged)))
+      ('error (when (file-exists-p path)
+                (setq vulpea-db-sync--async-failed
+                      (1+ vulpea-db-sync--async-failed))
+                (puthash path t vulpea-db-sync--not-indexed)))
       (_ nil))
+    (when (memq status '(applied unchanged))
+      (remhash path vulpea-db-sync--not-indexed))
     (setq vulpea-db-sync--async-dispatched
           (1- vulpea-db-sync--async-dispatched))
     (setq vulpea-db-sync--async-completed
@@ -1514,20 +1613,23 @@ announced (see `vulpea-db-sync--announced')."
        (hash-table-count vulpea-db-sync--queue-set)))
     (when (zerop vulpea-db-sync--async-dispatched)
       (let ((total (+ vulpea-db-sync--async-applied
-                      vulpea-db-sync--async-unchanged))
+                      vulpea-db-sync--async-unchanged
+                      vulpea-db-sync--async-failed))
             (duration (when vulpea-db-sync--async-start-time
                         (float-time
                          (time-subtract (current-time)
                                         vulpea-db-sync--async-start-time)))))
         (when (and vulpea-db-sync--announced (> total 0))
           (vulpea-db-sync--message
-           "Vulpea: background sync complete - %d file%s (%d updated, %d unchanged%s)"
+           "Vulpea: background sync complete - %d file%s (%s%s)"
            total (if (= total 1) "" "s")
-           vulpea-db-sync--async-applied
-           vulpea-db-sync--async-unchanged
+           (vulpea-db-sync--format-counts vulpea-db-sync--async-applied
+                                          vulpea-db-sync--async-unchanged
+                                          vulpea-db-sync--async-failed)
            (if duration (format ", %.2fs" duration) "")))
         (setq vulpea-db-sync--async-applied 0
               vulpea-db-sync--async-unchanged 0
+              vulpea-db-sync--async-failed 0
               vulpea-db-sync--async-completed 0
               vulpea-db-sync--async-start-time nil)
         ;; A scan sends the worker only its changed files, so the
@@ -1536,7 +1638,7 @@ announced (see `vulpea-db-sync--announced')."
         ;; the queue clears the flag when it finishes instead.
         (when (and (null vulpea-db-sync--queue)
                    (not vulpea-db-sync--processing))
-          (setq vulpea-db-sync--announced nil))))))
+          (vulpea-db-sync--end-announced))))))
 
 (defun vulpea-db-sync--changed-on-disk-p (path &optional hash-cache attrs)
   "Return non-nil when PATH's stamp differs from the stored one.
@@ -2170,24 +2272,25 @@ Also performs cleanup of:
     (vulpea-db-sync--cleanup-deleted-files)
     (vulpea-db-sync--cleanup-untracked-files)
 
-    ;; Refresh dir-locals hashes.  During a FORCE scan the reaction is
-    ;; suppressed: everything is about to be re-indexed anyway, a
-    ;; per-subtree pass on top would only duplicate work
-    (let ((vulpea-db-sync-reindex-on-dir-locals-change
-           (if force nil vulpea-db-sync-reindex-on-dir-locals-change)))
-      (vulpea-db-sync--check-dir-locals
-       (mapcan #'vulpea-db-sync--list-org-files
-               vulpea-db-sync-directories)))
+    (vulpea-db-sync--with-one-warning
+      ;; Refresh dir-locals hashes.  During a FORCE scan the reaction is
+      ;; suppressed: everything is about to be re-indexed anyway, a
+      ;; per-subtree pass on top would only duplicate work
+      (let ((vulpea-db-sync-reindex-on-dir-locals-change
+             (if force nil vulpea-db-sync-reindex-on-dir-locals-change)))
+        (vulpea-db-sync--check-dir-locals
+         (mapcan #'vulpea-db-sync--list-org-files
+                 vulpea-db-sync-directories)))
 
-    ;; Scan directories
-    (if force
-        (progn
-          (vulpea-db-sync--message "Vulpea: Starting FORCE scan (re-indexing all files)...")
-          (dolist (dir vulpea-db-sync-directories)
-            (vulpea-db-sync-update-directory dir 'force)))
-      ;; Smart detection
-      (dolist (dir vulpea-db-sync-directories)
-        (vulpea-db-sync-update-directory dir)))))
+      ;; Scan directories
+      (if force
+          (progn
+            (vulpea-db-sync--message "Vulpea: Starting FORCE scan (re-indexing all files)...")
+            (dolist (dir vulpea-db-sync-directories)
+              (vulpea-db-sync-update-directory dir 'force)))
+        ;; Smart detection
+        (dolist (dir vulpea-db-sync-directories)
+          (vulpea-db-sync-update-directory dir))))))
 
 (defun vulpea-db-sync-update-file (path)
   "Manually update database for file at PATH.
@@ -2241,56 +2344,65 @@ settings migrations from freezing the session."
           ;; Reset counters for fresh sync
           (setq vulpea-db-sync--queue-total 0
                 vulpea-db-sync--processed-total 0
-                vulpea-db-sync--updated-total 0)
+                vulpea-db-sync--updated-total 0
+                vulpea-db-sync--failed-total 0)
           (dolist (file files)
             (vulpea-db-sync--enqueue file force)))
       ;; Sync mode: use smart detection or force
-      (let ((db (vulpea-db))
-            (updated 0)
-            (unchanged 0)
-            (unchanged-paths nil)
-            (total (length files))
-            (processed 0))
-        (if force
-            (vulpea-db-sync--message "Vulpea: FORCE syncing %d file%s (re-indexing all)..."
-                                     total (if (= total 1) "" "s"))
-          (vulpea-db-sync--message "Vulpea: Syncing %d file%s..." total (if (= total 1) "" "s")))
+      (vulpea-db-sync--with-one-warning
+        (let ((db (vulpea-db))
+              (updated 0)
+              (unchanged 0)
+              (failed 0)
+              (unchanged-paths nil)
+              (total (length files))
+              (processed 0))
+          (if force
+              (vulpea-db-sync--message "Vulpea: FORCE syncing %d file%s (re-indexing all)..."
+                                       total (if (= total 1) "" "s"))
+            (vulpea-db-sync--message "Vulpea: Syncing %d file%s..." total (if (= total 1) "" "s")))
 
-        ;; Fetch all file hashes in one query for smart detection (huge speedup)
-        (let ((hash-cache (unless force
-                            (vulpea-db--get-file-hashes files))))
-          (vulpea-db-sync--flushing-deferred-claimants
-            (vulpea-db--with-transaction db
-              (dolist (file files)
-                (condition-case err
-                    (if force
-                        ;; Force mode: always update
-                        (progn
-                          (vulpea-db-update-file file)
-                          (setq updated (1+ updated)))
-                      ;; Smart detection mode with hash cache
-                      (if (vulpea-db-sync--update-file-if-changed file hash-cache)
-                          (setq updated (1+ updated))
-                        (setq unchanged (1+ unchanged))
-                        (push file unchanged-paths)))
-                  (error
-                   (message "Vulpea: Error updating %s: %s"
-                            file (error-message-string err))))
-                (setq processed (1+ processed))
-                ;; Report progress at intervals
-                (when (and vulpea-db-sync-progress-interval
-                           (> total vulpea-db-sync-progress-interval)
-                           (zerop (mod processed vulpea-db-sync-progress-interval)))
-                  (vulpea-db-sync--message "Vulpea: Progress: %d/%d files (%d updated, %d unchanged)"
-                                           processed total updated unchanged)))))
-          ;; Skipped files were not read, so nothing registered their
-          ;; ids with org-id; put back what it is missing.
-          (vulpea-db-sync--register-org-ids-for unchanged-paths)
-          (vulpea-db-sync--message "Vulpea: Checked %d file%s (%d updated, %d unchanged)"
-                                   (+ updated unchanged)
-                                   (if (= (+ updated unchanged) 1) "" "s")
-                                   updated
-                                   unchanged))))))
+          ;; Fetch all file hashes in one query for smart detection (huge speedup)
+          (let ((hash-cache (unless force
+                              (vulpea-db--get-file-hashes files))))
+            (vulpea-db-sync--flushing-deferred-claimants
+              (vulpea-db--with-transaction db
+                (dolist (file files)
+                  (condition-case err
+                      (progn
+                        (if force
+                            ;; Force mode: always update
+                            (progn
+                              (vulpea-db-update-file file)
+                              (setq updated (1+ updated)))
+                          ;; Smart detection mode with hash cache
+                          (if (vulpea-db-sync--update-file-if-changed file hash-cache)
+                              (setq updated (1+ updated))
+                            (setq unchanged (1+ unchanged))
+                            (push file unchanged-paths)))
+                        (remhash file vulpea-db-sync--not-indexed))
+                    (error
+                     (setq failed (1+ failed))
+                     (puthash file t vulpea-db-sync--not-indexed)
+                     (message "Vulpea: Error updating %s: %s"
+                              file (error-message-string err))))
+                  (setq processed (1+ processed))
+                  ;; Report progress at intervals
+                  (when (and vulpea-db-sync-progress-interval
+                             (> total vulpea-db-sync-progress-interval)
+                             (zerop (mod processed vulpea-db-sync-progress-interval)))
+                    (vulpea-db-sync--message "Vulpea: Progress: %d/%d files (%s)"
+                                             processed total
+                                             (vulpea-db-sync--format-counts
+                                              updated unchanged failed))))))
+            ;; Skipped files were not read, so nothing registered their
+            ;; ids with org-id; put back what it is missing.
+            (vulpea-db-sync--register-org-ids-for unchanged-paths)
+            (vulpea-db-sync--message "Vulpea: Checked %d file%s (%s)"
+                                     (+ updated unchanged failed)
+                                     (if (= (+ updated unchanged failed) 1) "" "s")
+                                     (vulpea-db-sync--format-counts
+                                      updated unchanged failed))))))))
 
 (defun vulpea-db-sync--wait-for-worker ()
   "Wait for the extraction worker to finish its work.
@@ -2381,13 +2493,17 @@ called while the sync queue is processing a batch, where none of this
 can run."
   (when vulpea-db-sync--processing
     (user-error "Vulpea: cannot catch up while the sync queue is processing"))
-  (vulpea-db-sync--wait-for-worker)
-  ;; Queued work goes first: after a schema change the queue holds
-  ;; every file for a forced re-index, and a scan ahead of it would
-  ;; index them all twice
-  (vulpea-db-sync--drain-queue)
-  (vulpea-db-sync--scan-in-session)
-  (vulpea-db-sync--drain-queue))
+  (vulpea-db-sync--with-one-warning
+    (vulpea-db-sync--wait-for-worker)
+    ;; The worker could not end its sync while the queue was held, and
+    ;; with nothing queued the draining below does not end it either
+    (vulpea-db-sync--end-run-if-drained)
+    ;; Queued work goes first: after a schema change the queue holds
+    ;; every file for a forced re-index, and a scan ahead of it would
+    ;; index them all twice
+    (vulpea-db-sync--drain-queue)
+    (vulpea-db-sync--scan-in-session)
+    (vulpea-db-sync--drain-queue)))
 
 ;;; Directory Management
 ;;

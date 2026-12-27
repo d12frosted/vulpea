@@ -3039,12 +3039,15 @@ Status messages are on, as by default."
          (vulpea-db-sync--queue-total 0)
          (vulpea-db-sync--processed-total 0)
          (vulpea-db-sync--updated-total 0)
+         (vulpea-db-sync--failed-total 0)
          (vulpea-db-sync--sync-start-time nil)
          (vulpea-db-sync--async-dispatched 0)
          (vulpea-db-sync--async-applied 0)
          (vulpea-db-sync--async-unchanged 0)
+         (vulpea-db-sync--async-failed 0)
          (vulpea-db-sync--async-completed 0)
          (vulpea-db-sync--async-start-time nil)
+         (vulpea-db-sync--not-indexed (make-hash-table :test 'equal))
          (vulpea-db-sync--announced nil))
      (unwind-protect
          (progn ,@body)
@@ -3198,6 +3201,271 @@ worker's later ones still show, and the sync ends after both."
                          "Vulpea: background sync complete - 1 file (1 updated"
                          (car (last lines)))))
               (should-not vulpea-db-sync--announced))
+          (delete-directory dir t))))))
+
+;;; Failed files in the summary (issue #498)
+
+(defmacro vulpea-db-sync-test--with-broken-files (names &rest body)
+  "Run BODY with indexing failing for files whose name is in NAMES.
+WARNINGS is bound to the warnings shown so far, newest first."
+  (declare (indent 1))
+  ;; Loaded first: its autoload would replace the stub below
+  (require 'warnings)
+  `(let ((warnings nil)
+         (update (symbol-function 'vulpea-db-update-file)))
+     (cl-letf (((symbol-function 'vulpea-db-update-file)
+                (lambda (path &rest args)
+                  (if (member (file-name-nondirectory path) ,names)
+                      (error "Broken")
+                    (apply update path args))))
+               ((symbol-function 'display-warning)
+                (lambda (_type text &rest _) (push text warnings))))
+       ,@body)))
+
+(ert-deftest vulpea-db-sync-summary-counts-failed-files ()
+  "Files that fail to index are in the summary and in one warning.
+The sync spans two batches with a failure in each."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir (make-temp-file "vulpea-failed-" t))
+             (paths (vulpea-db-sync-test--make-org-files dir 4))
+             (vulpea-db-sync-directories (list dir))
+             (vulpea-db-async-extraction nil)
+             (vulpea-db-sync-batch-size 2))
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files
+                '("note-000.org" "note-003.org")
+              (dolist (path paths)
+                (vulpea-db-sync--enqueue path 'force))
+              (let ((lines (vulpea-db-sync-test--status-lines
+                            (lambda ()
+                              (vulpea-db-sync--process-queue)
+                              (vulpea-db-sync--process-queue)))))
+                (should (string-prefix-p
+                         "Vulpea: Sync complete - 4 files (2 updated, 0 unchanged, 2 failed"
+                         (car (last lines)))))
+              (should (= 1 (length warnings)))
+              (should (string-prefix-p "2 files could not be indexed"
+                                       (car warnings)))
+              (should (hash-table-empty-p vulpea-db-sync--not-indexed)))
+          (delete-directory dir t))))))
+
+(ert-deftest vulpea-db-sync-summary-shown-when-every-file-fails ()
+  "A sync that indexed nothing still ends with a summary."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir (make-temp-file "vulpea-all-failed-" t))
+             (paths (vulpea-db-sync-test--make-org-files dir 2))
+             (vulpea-db-sync-directories (list dir))
+             (vulpea-db-async-extraction nil))
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files
+                '("note-000.org" "note-001.org")
+              (dolist (path paths)
+                (vulpea-db-sync--enqueue path 'force))
+              (should (string-prefix-p
+                       "Vulpea: Sync complete - 2 files (0 updated, 0 unchanged, 2 failed"
+                       (car (last (vulpea-db-sync-test--status-lines
+                                   #'vulpea-db-sync--process-queue)))))
+              (should (= 1 (length warnings))))
+          (delete-directory dir t))))))
+
+(ert-deftest vulpea-db-sync-single-failed-file-does-not-warn ()
+  "A failed save shows its error only, and is not counted later."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir (make-temp-file "vulpea-failed-save-" t))
+             (paths (vulpea-db-sync-test--make-org-files dir 1))
+             (vulpea-db-sync-directories (list dir))
+             (vulpea-db-async-extraction nil))
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files '("note-000.org")
+              (vulpea-db-sync--enqueue (car paths) 'force)
+              (let ((lines (vulpea-db-sync-test--status-lines
+                            #'vulpea-db-sync--process-queue)))
+                (should (= 1 (length lines)))
+                (should (string-prefix-p "Vulpea: Error updating" (car lines))))
+              (should-not warnings)
+              (should (hash-table-empty-p vulpea-db-sync--not-indexed)))
+          (delete-directory dir t))))))
+
+(ert-deftest vulpea-db-sync-background-summary-counts-failed-files ()
+  "Files the worker path could not index are in the background summary.
+A deleted file completes as `error' too, but it is not a failure.  The
+warning waits for the end of the sync, however many times the worker
+catches up with the queue before that."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir (make-temp-file "vulpea-failed-bg-" t))
+             (paths (vulpea-db-sync-test--make-org-files dir 3))
+             (gone (expand-file-name "gone.org" dir)))
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files nil
+              (setq vulpea-db-sync--announced t
+                    vulpea-db-sync--async-dispatched 3
+                    ;; More of the same sync is still queued
+                    vulpea-db-sync--queue (list (cons (nth 2 paths) 0)))
+              (should (equal (vulpea-db-sync-test--status-lines
+                              (lambda ()
+                                (vulpea-db-sync--worker-done (nth 0 paths) 'applied 1)
+                                (vulpea-db-sync--worker-done gone 'error nil)
+                                (vulpea-db-sync--worker-done (nth 1 paths) 'error nil)))
+                             '("Vulpea: background sync complete - 2 files (1 updated, 0 unchanged, 1 failed)")))
+              (should-not warnings)
+              (setq vulpea-db-sync--queue nil
+                    vulpea-db-sync--async-dispatched 1)
+              (vulpea-db-sync-test--status-lines
+               (lambda ()
+                 (vulpea-db-sync--worker-done (nth 2 paths) 'error nil)))
+              (should (= 1 (length warnings)))
+              (should (string-prefix-p "2 files could not be indexed"
+                                       (car warnings)))
+              (should-not vulpea-db-sync--announced))
+          (delete-directory dir t))))))
+
+(ert-deftest vulpea-db-sync-update-directory-counts-failed-files ()
+  "The blocking directory scan reports failures the same way."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (let* ((dir (make-temp-file "vulpea-failed-dir-" t))
+           (vulpea-db-sync-verbose t)
+           (vulpea-db-autosync-mode nil)
+           (vulpea-db-sync-directories (list dir)))
+      (vulpea-db-sync-test--make-org-files dir 3)
+      (unwind-protect
+          (vulpea-db-sync-test--with-broken-files '("note-001.org")
+            (should (equal (car (last (vulpea-db-sync-test--status-lines
+                                       (lambda ()
+                                         (vulpea-db-sync-update-directory dir 'force)))))
+                           "Vulpea: Checked 3 files (2 updated, 0 unchanged, 1 failed)"))
+            (should (= 1 (length warnings)))
+            (should (string-prefix-p "1 file could not be indexed"
+                                     (car warnings))))
+        (delete-directory dir t)))))
+
+(ert-deftest vulpea-db-sync-full-scan-warns-once-for-all-directories ()
+  "A blocking scan of several directories gives one warning in total."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir-a (make-temp-file "vulpea-failed-a-" t))
+             (dir-b (make-temp-file "vulpea-failed-b-" t))
+             (vulpea-db-autosync-mode nil)
+             (vulpea-db-sync-directories (list dir-a dir-b)))
+        (vulpea-db-sync-test--make-org-files dir-a 2)
+        (vulpea-db-sync-test--make-org-files dir-b 2)
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files '("note-001.org")
+              (vulpea-db-sync-test--status-lines
+               (lambda () (vulpea-db-sync-full-scan 'force)))
+              (should (= 1 (length warnings)))
+              (should (string-prefix-p "2 files could not be indexed"
+                                       (car warnings))))
+          (delete-directory dir-a t)
+          (delete-directory dir-b t))))))
+
+(ert-deftest vulpea-db-sync-full-scan-warns-once-with-dir-locals-change ()
+  "A re-index caused by dir-locals shares the warning of its scan.
+With autosync off it runs right away, before the scan itself."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir (make-temp-file "vulpea-failed-locals-" t))
+             (vulpea-db-autosync-mode nil)
+             (vulpea-db-sync-directories (list dir))
+             (passes 0))
+        (vulpea-db-sync-test--make-org-files dir 2)
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files '("note-001.org")
+              (cl-letf (((symbol-function 'vulpea-db-sync--check-dir-locals)
+                         (lambda (&rest _)
+                           (setq passes (1+ passes))
+                           (vulpea-db-sync-update-directory dir 'force))))
+                (vulpea-db-sync-test--status-lines
+                 (lambda () (vulpea-db-sync-full-scan 'force))))
+              (should (= 1 passes))
+              (should (= 1 (length warnings))))
+          (delete-directory dir t))))))
+
+(ert-deftest vulpea-db-sync-aborted-scan-leaves-no-failures-behind ()
+  "A scan that is quit does not hand its failed files to a later sync."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (vulpea-db-sync-test--with-broken-files nil
+        (condition-case nil
+            (vulpea-db-sync--with-one-warning
+              (puthash "/tmp/broken.org" t vulpea-db-sync--not-indexed)
+              (signal 'quit nil))
+          (quit nil))
+        (should-not warnings)
+        (should (hash-table-empty-p vulpea-db-sync--not-indexed))))))
+
+(ert-deftest vulpea-db-sync-warning-skips-files-deleted-meanwhile ()
+  "A file that failed and was deleted before the end is not reported."
+  (vulpea-db-sync-test--with-fresh-queue
+    (vulpea-db-sync-test--with-broken-files nil
+      (puthash "/tmp/vulpea-no-such-file.org" t vulpea-db-sync--not-indexed)
+      (vulpea-db-sync--warn-not-indexed)
+      (should-not warnings)
+      (should (hash-table-empty-p vulpea-db-sync--not-indexed)))))
+
+(ert-deftest vulpea-db-sync-blocking-start-warns-once-with-forced-reindex ()
+  "A blocking start that also re-indexes everything gives one warning."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir (make-temp-file "vulpea-failed-start-" t))
+             (vulpea-db-autosync-mode nil)
+             (vulpea-db-sync-directories (list dir))
+             (vulpea-db-sync-scan-on-enable 'blocking)
+             (vulpea-db-sync-external-method nil)
+             (vulpea-db-async-extraction nil)
+             (vulpea-db--settings-changed t))
+        (vulpea-db-sync-test--make-org-files dir 2)
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files '("note-001.org")
+              (vulpea-db-sync-test--status-lines
+               (lambda () (vulpea-db-autosync-mode 1)))
+              (should-not vulpea-db--settings-changed)
+              (should (= 1 (length warnings))))
+          (vulpea-db-autosync-mode -1)
+          (delete-directory dir t))))))
+
+(ert-deftest vulpea-db-sync-catch-up-ends-the-sync-it-waited-for ()
+  "Catching up warns once and leaves nothing for a later save to report.
+The worker finishes while the queue is held, so its last reply cannot
+end the sync.  The scan then fails on the same file again, and that is
+still one file."
+  (vulpea-test--with-temp-db
+    (vulpea-db)
+    (vulpea-db-sync-test--with-fresh-queue
+      (let* ((dir (make-temp-file "vulpea-failed-catch-up-" t))
+             (paths (vulpea-db-sync-test--make-org-files dir 2))
+             (vulpea-db-sync-directories (list dir))
+             (vulpea-db-autosync-mode t)
+             (busy t))
+        (unwind-protect
+            (vulpea-db-sync-test--with-broken-files '("note-001.org")
+              (setq vulpea-db-sync--announced t
+                    vulpea-db-sync--async-dispatched 1)
+              (cl-letf (((symbol-function 'vulpea-db-worker-busy-p)
+                         (lambda ()
+                           (when busy
+                             (setq busy nil)
+                             (vulpea-db-sync--worker-done
+                              (nth 1 paths) 'error nil)
+                             t))))
+                (vulpea-db-sync-test--status-lines #'vulpea-db-sync-catch-up))
+              (should-not vulpea-db-sync--announced)
+              (should (hash-table-empty-p vulpea-db-sync--not-indexed))
+              (should (= 1 (length warnings)))
+              (should (string-prefix-p "1 file could not be indexed"
+                                       (car warnings))))
           (delete-directory dir t))))))
 
 (ert-deftest vulpea-db-sync-sync-after-restart-is-announced ()

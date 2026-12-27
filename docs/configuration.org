@@ -830,7 +830,9 @@ sync of several files (the scan when autosync starts,
 =Vulpea: Syncing N files...= when it starts and a summary when it is
 done: =Vulpea: Sync complete= for the files handled in your session,
 =Vulpea: background sync complete= for those the background worker
-parsed. Saving a note syncs a single file, and that happens silently,
+parsed. When some files could not be indexed, the summary has a failed
+count and a warning follows, with the errors themselves in =*Messages*=.
+Saving a note syncs a single file, and that happens silently,
 so a command that saves a note and reports what it did keeps its
 message on screen.
 
